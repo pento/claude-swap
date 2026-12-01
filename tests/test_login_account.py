@@ -605,6 +605,63 @@ def test_a_setup_token_account_records_no_account_to_sign_in_as(temp_home: Path)
     run.assert_not_called()
 
 
+def test_an_anthropic_profile_account_has_no_sign_in(temp_home: Path):
+    s = _switcher(temp_home)
+    s.add_profile_account("mythos", slot=2)
+
+    with patch("claude_swap.signin.run") as run:
+        with pytest.raises(ValidationError, match="Anthropic profile 'mythos'") as e:
+            s.login_account("2")
+
+    run.assert_not_called()
+    assert "cswap add --profile" in str(e.value)
+    assert "cswap run 2" in str(e.value)
+
+
+def _profile_slot_labelled(s: ClaudeAccountSwitcher, num: int, account) -> None:
+    """A profile slot carrying ``account``'s address and organization, as
+    ``cswap add --profile --email`` and a signed-in profile can leave it."""
+    email, org, _uuid = account
+    s.add_profile_account("mythos", slot=num, email=email)
+    data = s._get_sequence_data()
+    data["accounts"][str(num)]["organizationUuid"] = org
+    s._write_json(s.sequence_file, data)
+
+
+@pytest.mark.parametrize("dead", [False, True])
+def test_a_sign_in_matching_an_anthropic_profile_slot_stores_nothing(
+    temp_home: Path, dead: bool
+):
+    """A profile slot stores no login: an OAuth sign-in under its address and
+    organization is neither reported as already saved nor written into it."""
+    s = _switcher(temp_home)
+    _profile_slot_labelled(s, 2, B)
+    before = s._get_sequence_data()["accounts"]["2"]
+
+    with patch.object(s, "_slot_token_dead", return_value=dead):
+        with pytest.raises(SignInError, match="Anthropic profile 'mythos'") as e:
+            _login(s, _sign_in(*B))
+
+    assert "cswap add --profile mythos --slot 2 --email" in str(e.value)
+    data = s._get_sequence_data()
+    assert data["accounts"]["2"] == before
+    assert list(data["accounts"]) == ["1", "2"]
+    assert s._read_account_credentials("2", "b@example.com") == ""
+
+
+def test_a_new_account_takes_the_slot_after_an_anthropic_profile(temp_home: Path):
+    s = _switcher(temp_home)
+    s.add_profile_account("mythos", slot=2)
+    profile_record = s._get_sequence_data()["accounts"]["2"]
+
+    _login(s, _sign_in(*B))
+
+    accounts = s._get_sequence_data()["accounts"]
+    assert accounts["2"] == profile_record
+    assert accounts["3"]["email"] == "b@example.com"
+    assert s._read_account_credentials("3", "b@example.com") == _creds("new")
+
+
 def test_an_account_removed_during_the_sign_in_is_reported(temp_home: Path):
     s = _switcher(temp_home, stored=((1, A), (2, B)))
 

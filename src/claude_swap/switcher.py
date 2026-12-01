@@ -4869,6 +4869,9 @@ class ClaudeAccountSwitcher:
           ``email`` it must have that address. Otherwise nothing is stored.
         - The account Claude Code is using, when it has no slot, is left to
           ``cswap add``, which stores the login Claude Code holds.
+        - An Anthropic-profile slot (see ``anthropic_profile``) stores no
+          login: naming one is refused before the sign-in, and a sign-in
+          under its address and organization stores nothing.
 
         When the replaced login is the one Claude Code is using, the live
         login is rewritten from the slot (``_activate_stored_login``) before
@@ -4917,6 +4920,15 @@ class ClaudeAccountSwitcher:
                 .get("accounts", {}).get(target, {}).get("organizationName", ""),
                 target_org,
             )
+            profile_name = self._profile_slot_name(target)
+            if profile_name is not None:
+                raise ValidationError(
+                    f"Account {target} is Anthropic profile '{profile_name}', "
+                    "whose login Claude Code keeps itself; cswap login does not "
+                    f"sign it in. Sign in with: cswap run {target}, then /login. "
+                    f"To point the slot at another profile: cswap add --profile "
+                    f"NAME --slot {target}"
+                )
             if self._account_kind(target) == "api_key":
                 raise ValidationError(
                     f"Account {target} is an API key, which has no sign-in. "
@@ -5077,8 +5089,9 @@ class ClaudeAccountSwitcher:
         says whether the account is the one Claude Code is using.
 
         Raises:
-            SignInError: ``target`` no longer holds this account, or the
-                account's slot records another account id.
+            SignInError: ``target`` no longer holds this account, the
+                account's slot records another account id, or that slot is
+                an Anthropic profile.
             ValidationError: ``alias`` belongs to another account.
         """
         data = self._get_sequence_data()
@@ -5091,6 +5104,21 @@ class ClaudeAccountSwitcher:
             raise SignInError(
                 f"Account {target} was removed or moved while the sign-in "
                 "was open. Nothing was changed."
+            )
+        profile_name = (
+            self._profile_slot_name(slot) if slot is not None else None
+        )
+        if profile_name is not None:
+            # An Anthropic-profile slot stores no login and is never switched
+            # to, so an OAuth login can neither be kept as its nor written
+            # into it. Two slots cannot share an address and organization.
+            raise SignInError(
+                f"You signed in as {result.email} [{tag}], but Account {slot} "
+                f"is Anthropic profile '{profile_name}' under the same address "
+                "and organization, and it stores no login. Nothing was "
+                "changed. Give the profile slot another label with: cswap add "
+                f"--profile {profile_name} --slot {slot} --email ADDRESS, then "
+                "run cswap login again."
             )
         stored_uuid = (
             (accounts[slot].get("uuid") or "").strip() if slot is not None else ""
