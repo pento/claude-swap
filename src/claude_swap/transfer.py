@@ -213,6 +213,20 @@ def export_accounts(
         org_uuid = record.get("organizationUuid", "") or ""
 
         if anthropic_profile.is_profile_record(record):
+            profile_name = anthropic_profile.profile_name_of(record)
+            if profile_name is None:
+                # Import validates the name and refuses the whole file on a
+                # bad one, so a damaged record would poison the backup.
+                if explicit_account:
+                    raise TransferError(
+                        f"account {num} ({email}) names no usable Anthropic "
+                        "profile"
+                    )
+                _eprint(
+                    f"Skipping Account-{num} ({email}): it names no usable "
+                    "Anthropic profile"
+                )
+                continue
             profile_entry: dict[str, Any] = {
                 "number": int(num),
                 "email": email,
@@ -221,7 +235,7 @@ def export_accounts(
                 "organizationName": record.get("organizationName", "") or "",
                 "added": record.get("added", ""),
                 "kind": anthropic_profile.PROFILE_KIND,
-                "profile": record.get("profile", ""),
+                "profile": profile_name,
             }
             if record.get("alias"):
                 profile_entry["alias"] = record["alias"]

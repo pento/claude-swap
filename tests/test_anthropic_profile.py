@@ -542,9 +542,27 @@ class TestAddGuard:
         monkeypatch.setattr(
             switcher, "_read_capture_credentials", lambda: OAUTH_CREDS
         )
-        with pytest.raises(ValidationError, match="Anthropic-profile slot"):
+        with pytest.raises(ValidationError, match="Anthropic profile 'mythos'"):
             switcher.add_account()
         assert switcher._get_sequence_data()["accounts"]["6"]["kind"] == "profile"
+
+    @pytest.mark.parametrize("slot", [6, 7])
+    def test_add_to_a_named_slot_refuses_a_profile_identity_clash(
+        self, switcher, temp_home: Path, monkeypatch, slot
+    ):
+        """With --slot, neither the profile slot itself nor another slot can
+        take a login under the profile slot's address and organization: the
+        first would overwrite the profile record, the second would move it."""
+        self._live_identity(temp_home)
+        _write_profile(organization_uuid="org-p")
+        switcher.add_profile_account("mythos", slot=6, email="person@example.com")
+        before = switcher._get_sequence_data()["accounts"]
+        monkeypatch.setattr(
+            switcher, "_read_capture_credentials", lambda: OAUTH_CREDS
+        )
+        with pytest.raises(ValidationError, match="--profile mythos --slot 6"):
+            switcher.add_account(slot=slot, assume_yes=True)
+        assert switcher._get_sequence_data()["accounts"] == before
 
 
 # ---------------------------------------------------------------------------
@@ -766,3 +784,88 @@ class TestReviewFixes:
         import_accounts(switcher, str(src))
         assert "7" not in switcher._get_sequence_data()["accounts"]
         assert "already slot 6" in capsys.readouterr().err
+
+
+class TestIdentityClash:
+    """A profile slot labelled with a real address can carry the same address
+    and organization as a claude.ai login."""
+
+    def _clash(self, switcher, temp_home: Path) -> None:
+        (temp_home / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {
+                "emailAddress": "person@example.com",
+                "accountUuid": "uuid-p",
+                "organizationUuid": "org-console",
+            }
+        }))
+        _write_profile()
+        _seed_oauth_slot(switcher, "1", "one@example.com")
+        switcher.add_profile_account("mythos", slot=6, email="person@example.com")
+
+    def test_the_live_login_is_not_the_profile_slot(self, switcher, temp_home):
+        self._clash(switcher, temp_home)
+        assert switcher.current_account_number() is None
+        info = {row[0]: row[4] for row in switcher._build_accounts_info()}
+        assert info[6] is False
+
+    def test_a_switch_does_not_back_the_live_login_up_into_it(
+        self, switcher, temp_home, monkeypatch
+    ):
+        self._clash(switcher, temp_home)
+        live = temp_home / ".claude" / ".credentials.json"
+        live.parent.mkdir(parents=True, exist_ok=True)
+        live.write_text(OAUTH_CREDS.replace("tok", "live-tok"))
+        before = switcher._get_sequence_data()["accounts"]["6"]
+        switcher.switch_to("1")
+        assert switcher._get_sequence_data()["accounts"]["6"] == before
+        assert switcher._read_account_credentials("6", "person@example.com") == ""
+        assert switcher._read_account_config("6", "person@example.com") == ""
+
+
+class TestRelabel:
+    def test_relabel_keeps_the_session_profile(self, switcher):
+        switcher.add_profile_account("mythos", slot=6)
+        old_label = anthropic_profile.default_label("mythos")
+        old_dir = session_dir_for(switcher.backup_dir, "6", old_label)
+        (old_dir / "projects").mkdir(parents=True)
+        (old_dir / "projects" / "chat.jsonl").write_text("history")
+
+        switcher.add_profile_account("mythos", slot=6, email="me@corp.example")
+
+        new_dir = session_dir_for(switcher.backup_dir, "6", "me@corp.example")
+        assert (new_dir / "projects" / "chat.jsonl").read_text() == "history"
+        assert not old_dir.exists()
+
+
+class TestExportDamagedProfile:
+    def _damage(self, switcher) -> None:
+        _seed_oauth_slot(switcher, "1", "one@example.com")
+        switcher.add_profile_account("mythos", slot=6)
+        data = switcher._get_sequence_data()
+        data["accounts"]["6"]["profile"] = ""
+        switcher._write_json(switcher.sequence_file, data)
+
+    def test_export_all_skips_it(self, switcher, temp_home: Path, capsys):
+        self._damage(switcher)
+        out = temp_home / "export.json"
+        export_accounts(switcher, str(out))
+        payload = json.loads(out.read_text())
+        assert "profiles" not in payload
+        assert "Skipping Account-6" in capsys.readouterr().err
+        import_accounts(switcher, str(out), force=True)
+
+    def test_export_of_that_account_is_refused(self, switcher, temp_home: Path):
+        from claude_swap.exceptions import TransferError
+
+        self._damage(switcher)
+        with pytest.raises(TransferError, match="no usable Anthropic profile"):
+            export_accounts(switcher, str(temp_home / "x.json"), account="6")
+
+
+def test_menubar_gives_a_profile_row_no_switch():
+    from claude_swap.menubar import is_run_only
+    from claude_swap.switcher import sentinel_note
+
+    assert is_run_only(sentinel_note(USAGE_ANTHROPIC_PROFILE))
+    assert not is_run_only(None)
+    assert not is_run_only({"five_hour": {"pct": 1}})
