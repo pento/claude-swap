@@ -395,6 +395,26 @@ class TestFetchUsage:
         assert result["seven_day"]["pct"] == 61.0
         assert "spend" not in result
 
+    def test_extra_usage_nothing_spent_has_null_utilization(self):
+        """Nothing spent this month: utilization is null, so pct comes from used and limit."""
+        result = self._fetch_with_response({
+            "five_hour": {"utilization": 22.0, "resets_at": None},
+            "extra_usage": {
+                "is_enabled": True,
+                "used_credits": 0.0,
+                "monthly_limit": 50000,
+                "utilization": None,
+                "currency": "AUD",
+            },
+        })
+        assert result["spend"] == {"used": 0.0, "limit": 500.0, "pct": 0.0, "currency": "AUD"}
+
+    def test_extra_usage_null_utilization_computed_from_used_and_limit(self):
+        result = self._fetch_with_response({
+            "extra_usage": {"is_enabled": True, "used_credits": 12500, "monthly_limit": 50000, "utilization": None},
+        })
+        assert result["spend"]["pct"] == 25.0
+
     def test_extra_usage_disabled_keeps_other_rows(self):
         """is_enabled=False suppresses spend even with valid numeric fields."""
         result = self._fetch_with_response({
