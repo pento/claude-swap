@@ -415,7 +415,7 @@ class TestFetchUsage:
         })
         assert result["spend"]["pct"] == 25.0
 
-    @pytest.mark.parametrize("monthly_limit", [0, "0", -100, 1e-320])
+    @pytest.mark.parametrize("monthly_limit", [0, "0", -100, 1e-320, float("inf"), float("nan")])
     def test_extra_usage_null_utilization_unusable_limit_skips_spend(self, monthly_limit):
         """A limit that gives no finite percentage drops spend without failing the fetch."""
         result = self._fetch_with_response({

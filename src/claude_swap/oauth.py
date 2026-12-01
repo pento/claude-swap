@@ -1248,7 +1248,7 @@ def build_usage_result(data: dict) -> dict | None:
             # so the spend entry is skipped rather than failing the whole fetch.
             try:
                 limit = float(monthly_limit)
-                if limit > 0:
+                if math.isfinite(limit) and limit > 0:
                     computed = float(used_credits) / limit * 100
                     if math.isfinite(computed):
                         utilization = computed
