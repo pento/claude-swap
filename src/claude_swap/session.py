@@ -313,6 +313,7 @@ MANAGED_KEY_SOURCE = "/login managed key"
 # managed-key lookup return nothing.
 _API_KEY_HELPER_SOURCE = "apiKeyHelper"
 _THIRD_PARTY_AUTH_METHOD = "third_party"
+_CLAUDE_AI_AUTH_METHOD = "claude.ai"
 
 # Bootstrap holds the backup-dir lock across one token refresh (10s network
 # timeout) plus auth-status probes, so it needs more headroom than the
@@ -1555,6 +1556,11 @@ class SessionManager:
             )
         if live:
             return "Sessions are running in this profile; exit them and run again."
+        if probe is not None and probe[1] == _CLAUDE_AI_AUTH_METHOD:
+            return (
+                "A claude.ai login left in the profile outranks the key, and "
+                "cswap could not remove it (is the Keychain locked?). Run again."
+            )
         return (
             "If Claude Code was updated since this last worked, cswap may "
             "need an update."
@@ -1605,7 +1611,10 @@ class SessionManager:
             config_data.get("oauthAccount") if isinstance(config_data, dict) else None
         )
         if not oauth_account:
-            raise self._no_stored_key_error(account_num)
+            raise SessionError(
+                f"Account-{account_num} has no stored config backup. "
+                f"Register it again: cswap add-token <key> --slot {account_num}"
+            )
 
         config_path = session_dir / ".claude.json"
         unreadable = SessionError(
@@ -1678,7 +1687,9 @@ class SessionManager:
                         keychain_service_name(session_dir), _keychain_account_name()
                     )
                 except macos_keychain.KEYCHAIN_ERRORS:
-                    pass  # best-effort; the key is checked below
+                    # Best-effort: the probe below reports a login left
+                    # behind, and the failure hint names it.
+                    pass
 
         if on_macos:
             try:

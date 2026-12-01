@@ -377,6 +377,8 @@ class _ProbeState:
         self.raises: Exception | None = None
         self.force_logged_out = False
         self.key_source: str | None = None
+        # A claude.ai login the seed could not remove (its Keychain item).
+        self.oauth_left_behind = False
 
 
 @pytest.fixture
@@ -415,7 +417,9 @@ def fake_status(monkeypatch, block_real_keychain):
             }
         elif state.third_party:
             payload = {"loggedIn": True, "authMethod": "third_party"}
-        elif (config_dir / ".credentials.json").exists():
+        elif (
+            state.oauth_left_behind or (config_dir / ".credentials.json").exists()
+        ):
             payload = {"loggedIn": True, "authMethod": "claude.ai", "email": email}
             if has_key:
                 payload["apiKeySource"] = "/login managed key"
@@ -703,7 +707,8 @@ class TestApiKeySeed:
     ):
         any_manager.switcher._write_account_config("2", _email(any_manager), "{}")
         with pytest.raises(
-            SessionError, match=r"no stored API key.*cswap add-token <key> --slot 2"
+            SessionError,
+            match=r"no stored config backup.*cswap add-token <key> --slot 2",
         ):
             _setup(any_manager)
 
@@ -871,6 +876,16 @@ class TestApiKeyValidation:
         fake_status.third_party = True
         with pytest.raises(SessionError, match="third-party provider"):
             _setup(any_manager)
+        self._assert_left_in_place(any_manager)
+
+    def test_claude_ai_login_left_behind_hint(self, any_manager, fake_status):
+        fake_status.oauth_left_behind = True
+        with pytest.raises(SessionError, match="failed validation") as exc:
+            _setup(any_manager)
+        assert "claude.ai login left in the profile outranks the key" in str(
+            exc.value
+        )
+        assert "cswap may need an update" not in str(exc.value)
         self._assert_left_in_place(any_manager)
 
     def test_logged_out_probe_reports_not_logged_in(self, any_manager, fake_status):
