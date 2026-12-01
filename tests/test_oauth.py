@@ -415,6 +415,16 @@ class TestFetchUsage:
         })
         assert result["spend"]["pct"] == 25.0
 
+    @pytest.mark.parametrize("monthly_limit", [0, "0", -100, 1e-320])
+    def test_extra_usage_null_utilization_unusable_limit_skips_spend(self, monthly_limit):
+        """A limit that gives no finite percentage drops spend without failing the fetch."""
+        result = self._fetch_with_response({
+            "five_hour": {"utilization": 22.0, "resets_at": None},
+            "extra_usage": {"is_enabled": True, "used_credits": 100, "monthly_limit": monthly_limit, "utilization": None},
+        })
+        assert result["five_hour"]["pct"] == 22.0
+        assert "spend" not in result
+
     def test_extra_usage_disabled_keeps_other_rows(self):
         """is_enabled=False suppresses spend even with valid numeric fields."""
         result = self._fetch_with_response({

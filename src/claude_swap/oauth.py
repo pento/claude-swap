@@ -1243,10 +1243,16 @@ def build_usage_result(data: dict) -> dict | None:
         used_credits = eu.get("used_credits")
         monthly_limit = eu.get("monthly_limit")
         utilization = eu.get("utilization")
-        if utilization is None and used_credits is not None and monthly_limit:
+        if utilization is None and used_credits is not None and monthly_limit is not None:
+            # A zero, negative or non-finite limit gives no usable percentage,
+            # so the spend entry is skipped rather than failing the whole fetch.
             try:
-                utilization = float(used_credits) / float(monthly_limit) * 100
-            except (TypeError, ValueError) as e:
+                limit = float(monthly_limit)
+                if limit > 0:
+                    computed = float(used_credits) / limit * 100
+                    if math.isfinite(computed):
+                        utilization = computed
+            except (TypeError, ValueError, OverflowError) as e:
                 _logger.debug("extra_usage utilization fallback failed: %r", e)
         if used_credits is not None and monthly_limit is not None and utilization is not None:
             try:
