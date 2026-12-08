@@ -11,6 +11,7 @@ alone.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -30,7 +31,9 @@ from claude_swap.paths import get_anthropic_config_dir
 from claude_swap.session import SessionManager, session_dir_for
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.transfer import export_accounts, import_accounts
+from tests.test_session import RETRY, _after_first_resolve, _profiles
 
+PROFILE_LABEL = "mythos@anthropic-profile.local"
 ACCESS = "sk-ant-oat01-profile-access-SECRET"
 REFRESH = "sk-ant-ort01-profile-refresh-SECRET"
 OAUTH_CREDS = json.dumps(
@@ -376,7 +379,170 @@ class TestRun:
         hook = SessionManager._run_if_anthropic_profile
         manager = SessionManager(switcher)
         # Returns (no exec) for an ordinary slot.
-        assert hook(manager, "2", "/fake/bin/claude", [], True, True) is None
+        assert hook(
+            manager, "2", ("two@example.com", ""), "/fake/bin/claude", [], True, True
+        ) is None
+
+    @pytest.mark.parametrize("empty", [False, True])
+    def test_credential_store_override_is_dropped_from_the_launch(
+        self, switcher, capture_exec, monkeypatch, tmp_path, capsys, empty
+    ):
+        """As for every session launch, and defined is what counts: an empty
+        value selects the default login's store."""
+        _write_profile()
+        switcher.add_profile_account("mythos", slot=6)
+        value = "" if empty else str(tmp_path / "another-store")
+        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", value)
+
+        with pytest.raises(_ExecCalled) as exc:
+            SessionManager(switcher).run("6", [])
+
+        env = exc.value.env
+        assert "CLAUDE_SECURESTORAGE_CONFIG_DIR" not in env
+        assert env["CLAUDE_CONFIG_DIR"] == str(
+            session_dir_for(switcher.backup_dir, "6", PROFILE_LABEL)
+        )
+        assert env["ANTHROPIC_PROFILE"] == "mythos"
+        out = capsys.readouterr()
+        assert "Ignoring CLAUDE_SECURESTORAGE_CONFIG_DIR" in out.out + out.err
+        # Only the child's environment changes.
+        assert os.environ["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == value
+
+    def test_no_credential_store_warning_without_the_override(
+        self, switcher, capture_exec, capsys
+    ):
+        _write_profile()
+        switcher.add_profile_account("mythos", slot=6)
+        with pytest.raises(_ExecCalled):
+            SessionManager(switcher).run("6", [])
+        out = capsys.readouterr()
+        assert "CLAUDE_SECURESTORAGE_CONFIG_DIR" not in out.out + out.err
+
+    def test_the_slots_record_is_read_once(self, switcher, capture_exec, monkeypatch):
+        """Its kind and its profile name come from one read of the account
+        list, so they are one account's."""
+        _write_profile()
+        switcher.add_profile_account("mythos", slot=6)
+        read = switcher._get_sequence_data
+        reads: list[int] = []
+
+        def counted():
+            reads.append(1)
+            return read()
+
+        monkeypatch.setattr(switcher, "_get_sequence_data", counted)
+        with pytest.raises(_ExecCalled):
+            SessionManager(switcher)._run_if_anthropic_profile(
+                "6", (PROFILE_LABEL, "org-console"), "/fake/bin/claude", [],
+                True, True,
+            )
+        assert len(reads) == 1
+
+
+class TestRunLaunchesTheSlotItResolved:
+    """A launch settles on one account. `cswap swap` and `cswap move` renumber
+    slots, so a profile slot can come to sit under a number that named a
+    login a moment ago, and the reverse."""
+
+    @pytest.fixture
+    def slots(self, switcher) -> ClaudeAccountSwitcher:
+        """Slot 1 holds a login and slot 6 the profile."""
+        _write_profile()
+        _seed_oauth_slot(switcher, "1", "one@example.com")
+        switcher.add_profile_account("mythos", slot=6)
+        return switcher
+
+    def test_expected_identity_that_matches_launches(self, slots, capture_exec):
+        with pytest.raises(_ExecCalled) as exc:
+            SessionManager(slots).run(
+                "6", [], expected_identity=(PROFILE_LABEL, "org-console")
+            )
+        assert exc.value.env["ANTHROPIC_PROFILE"] == "mythos"
+
+    @pytest.mark.parametrize(
+        "expected",
+        [("one@example.com", ""), (PROFILE_LABEL, ""), (PROFILE_LABEL, "org-x")],
+    )
+    def test_expected_identity_of_another_account_launches_nothing(
+        self, slots, capture_exec, expected
+    ):
+        """The caller settled on another account than the profile slot's:
+        the profile does not start in its place."""
+        with pytest.raises(SessionError, match=RETRY):
+            SessionManager(slots).run("6", [], expected_identity=expected)
+        assert _profiles(slots) == []
+
+    def test_mapped_directory_whose_slot_came_to_hold_the_profile(
+        self, slots, temp_home, capture_exec, monkeypatch, capsys
+    ):
+        """`cswap run` in a directory mapped to the login in slot 1. The
+        swap lands after the mapping gave its slot number, and slot 1 holds
+        the profile by the time the launch reads it."""
+        import argparse
+
+        from claude_swap import cli
+        from claude_swap.mappings import MappingStore
+
+        repo = temp_home / "work"
+        repo.mkdir()
+        MappingStore(slots.backup_dir).set(repo, "one@example.com", "")
+        monkeypatch.chdir(repo)
+        monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
+
+        run = SessionManager.run
+
+        def swap_then_run(self, *args, **kwargs):
+            self.switcher.swap_accounts("1", "6")
+            return run(self, *args, **kwargs)
+
+        monkeypatch.setattr(SessionManager, "run", swap_then_run)
+        args = argparse.Namespace(
+            account=None,
+            no_share=True,
+            share_history=None,
+            require_session=False,
+            debug=False,
+        )
+
+        # SystemExit, not _ExecCalled: nothing may launch.
+        with pytest.raises(SystemExit) as exc:
+            cli._run_launch(args, [])
+
+        assert exc.value.code == 1
+        assert RETRY in capsys.readouterr().err
+        assert _profiles(slots) == []
+
+    def test_profile_put_under_the_slot_after_it_was_resolved(
+        self, slots, capture_exec, monkeypatch
+    ):
+        """run() resolved the login in slot 1. After the swap slot 1 holds
+        the profile, which is not the account the launch settled on."""
+        _after_first_resolve(
+            monkeypatch, slots, lambda s: s.swap_accounts("1", "6")
+        )
+        with pytest.raises(SessionError, match=RETRY):
+            SessionManager(slots).run("1", [])
+        assert _profiles(slots) == []
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            pytest.param(lambda s: s.swap_accounts("1", "6"), id="swap"),
+            pytest.param(lambda s: s.move_account("6", "7"), id="move"),
+            pytest.param(
+                lambda s: s.remove_account("6", assume_yes=True), id="remove"
+            ),
+        ],
+    )
+    def test_profile_slot_renumbered_after_it_was_resolved(
+        self, slots, capture_exec, monkeypatch, change
+    ):
+        """run() resolved the profile in slot 6, and the slot holds a login
+        or nothing by the time its record is read."""
+        _after_first_resolve(monkeypatch, slots, change)
+        with pytest.raises(SessionError, match=RETRY):
+            SessionManager(slots).run("6", [])
+        assert not any(name.startswith("6-") for name in _profiles(slots))
 
 
 # ---------------------------------------------------------------------------

@@ -834,9 +834,6 @@ class SessionManager:
         # — an answer of True would read as asked for).
         requested_history = share_history
         share_history = self._resolve_share_history(requested_history)
-        self._run_if_anthropic_profile(
-            identifier, claude_bin, claude_args, share, share_history
-        )
 
         account_num, email, org_uuid = self._resolve_expecting(
             identifier, expected_identity
@@ -849,6 +846,11 @@ class SessionManager:
         self._ensure_not_api_key(account_num, email)
 
         config_dir_preset = os.environ.get("CLAUDE_CONFIG_DIR")
+        # An Anthropic-profile slot has a launch of its own, which does not
+        # return: nothing below applies to a slot that stores no login.
+        self._run_if_anthropic_profile(
+            account_num, identity, claude_bin, claude_args, share, share_history
+        )
         # Same-account fast path: never create a second credential copy
         # for the account that is already the active default login —
         # two copies of one account can drift if the server rotates the
@@ -969,31 +971,47 @@ class SessionManager:
 
     def _run_if_anthropic_profile(
         self,
-        identifier: str,
+        account_num: str,
+        identity: tuple[str, str],
         claude_bin: str,
         claude_args: list[str],
         share: bool,
         share_history: bool,
     ) -> None:
-        """Launch an Anthropic-profile slot; return for any other slot.
+        """Launch slot ``account_num`` when it is an Anthropic-profile slot;
+        return for any other slot.
+
+        ``identity`` is the ``(email, organizationUuid)`` ``run`` resolved the
+        slot to. The slot's record is read once here, for its kind and its
+        profile name together, and held against that identity, so the
+        profile that starts is the resolved account's. When `cswap swap` or
+        `cswap move` put another profile slot under the number in between,
+        nothing is launched and a ``SessionError`` says to retry. A login
+        slot put there, or none, returns from here, and ``setup_session``
+        stops the launch the same way.
 
         The slot stores no credential (see ``anthropic_profile``), so there is
         no same-account fast path, no seeding and no validation probe: the
         slot's session profile gets the usual sharing, then Claude Code starts
-        with ``CLAUDE_CONFIG_DIR`` on it and ``ANTHROPIC_PROFILE`` naming the
-        profile, which makes Claude Code use that profile and not a claude.ai
-        login. The auth-override variables are scrubbed as for any session.
+        in the environment of every session launch (``_probe_env``) with
+        ``ANTHROPIC_PROFILE`` naming the profile, which makes Claude Code use
+        that profile and not a claude.ai login.
         """
         from claude_swap import anthropic_profile
 
-        account_num, email, _org_uuid = self.switcher.resolve_account(identifier)
-        if self.switcher.account_kind_for(account_num) != anthropic_profile.PROFILE_KIND:
-            return
         record = (
             (self.switcher._get_sequence_data() or {})
             .get("accounts", {})
             .get(account_num)
         )
+        if not anthropic_profile.is_profile_record(record):
+            return
+        email = identity[0]
+        if (
+            record.get("email", ""),
+            record.get("organizationUuid", "") or "",
+        ) != identity:
+            raise self._account_changed_error(account_num, email)
         name = anthropic_profile.profile_name_of(record)
         if name is None:
             raise SessionError(
@@ -1018,6 +1036,14 @@ class SessionManager:
                 f"Ignoring {', '.join(scrubbed)} for this session — it would "
                 f"override the selected account inside Claude Code."
             )
+        # Defined, not truthy: an empty value selects the default login's
+        # store.
+        if CREDENTIAL_STORE_ENV_VAR in os.environ:
+            warning(
+                f"Ignoring {CREDENTIAL_STORE_ENV_VAR} for this session: it "
+                "would move Claude Code's credential store away from the "
+                "session's own profile."
+            )
 
         session_dir = session_dir_for(self.switcher.backup_dir, account_num, email)
         self._seed_profile_session(session_dir)
@@ -1029,10 +1055,7 @@ class SessionManager:
             f"{accent('Launching')} Account-{account_num} ({email}) "
             f"{muted(f'[session mode, Anthropic profile {name}]')}"
         )
-        env = {
-            k: v for k, v in os.environ.items() if k not in AUTH_OVERRIDE_ENV_VARS
-        }
-        env["CLAUDE_CONFIG_DIR"] = str(session_dir)
+        env = _probe_env(session_dir)
         env["ANTHROPIC_PROFILE"] = name
         self._exec(claude_bin, claude_args, env=env)
 
