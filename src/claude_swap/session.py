@@ -82,10 +82,12 @@ slot when it is read, and ``cswap swap`` and ``cswap move`` renumber slots.
 ``run`` therefore settles on one ``(email, organizationUuid)`` pair, its
 caller's or its own first resolution, and every later read of the slot is
 compared with it: ``setup_session``'s resolution, the slot before a profile
-is reused, and the slot under the bootstrap lock before a profile is seeded.
-Another account under the identifier, or none, stops the launch with a
-message to retry. The lock is released before the exec, so a renumbering
-that starts after the last comparison is not seen.
+is reused, and the slot under the bootstrap lock before a profile is seeded,
+for an OAuth and an API-key profile alike. Whether the account is an API-key
+account is looked up by that pair and not by the slot number. Another
+account under the identifier, or none, stops the launch with a message to
+retry. The lock is released before the exec, so a renumbering that starts
+after the last comparison is not seen.
 
 This module must not import ``switcher`` (switcher imports us for the
 session-aware guards); it receives a ``ClaudeAccountSwitcher`` instance.
@@ -1007,7 +1009,9 @@ class SessionManager:
         # The guards and the fast path below judge this account, so it is the
         # one setup_session has to find under ``identifier`` as well.
         identity = (email, org_uuid)
-        api_key_account = self.switcher.account_kind_for(account_num) == "api_key"
+        # Read by the account and not by ``account_num``, which names another
+        # account once a swap or move has renumbered the slot.
+        api_key_account = self.switcher.is_api_key_account(email, org_uuid)
 
         config_dir_preset = os.environ.get("CLAUDE_CONFIG_DIR")
         # Same-account fast path: never create a second credential copy
@@ -1346,7 +1350,7 @@ class SessionManager:
         )
         identity = (email, org_uuid)
         session_dir = session_dir_for(self.switcher.backup_dir, account_num, email)
-        if self.switcher.account_kind_for(account_num) == "api_key":
+        if self.switcher.is_api_key_account(email, org_uuid):
             return self._setup_api_key_session(
                 session_dir, account_num, email, org_uuid, share, share_history
             )
@@ -1587,7 +1591,14 @@ class SessionManager:
         deletes the profile: a failure raises and leaves it in place, because
         the usual causes are environmental and the directory can hold the
         account's own history.
+
+        The stored key and the profile path are keyed by the slot number, so
+        the slot is read again where ``setup_session`` reads it for an OAuth
+        account: before the profile is reused and, under the lock, before it
+        is seeded. A slot that holds another account by then, or none, stops
+        the launch with the message to retry.
         """
+        identity = (email, org_uuid)
         # Claude would look for the key's Keychain item under that variable's
         # location instead of the profile's. Defined but empty it makes Claude
         # read the default profile's key while the probe still reports the
@@ -1599,17 +1610,33 @@ class SessionManager:
                 f"look for Account-{account_num}'s API key outside its session "
                 f"profile. Unset it for this command."
             )
-        key = self._stored_api_key(account_num, email)
+        try:
+            key = self._stored_api_key(account_num, email)
+        except SessionError:
+            # A slot that a swap or move emptied or handed to another account
+            # has no key under this email, which reads like a key that needs
+            # registering again. The account is fine, the slot is not its.
+            self._resolve_expecting(account_num, identity)
+            raise
 
         if (
             not is_session_stale(session_dir)
             and profile_api_key_state(session_dir, key) == "current"
             and self._api_key_probe_ok(session_dir, email, org_uuid)
         ):
+            # A swap or move that committed while the profile was checked
+            # has moved the profile to the account's new slot, so this path
+            # is no longer its. Read without the lock, as in setup_session:
+            # one that has not written sequence.json yet is not seen.
+            self._resolve_expecting(account_num, identity)
             self._sync_sharing(session_dir, share, share_history)
             return session_dir, account_num, email
 
         with FileLock(self.switcher.lock_file, timeout=_BOOTSTRAP_LOCK_TIMEOUT):
+            # Swap and move renumber slots under this lock. Once the slot is
+            # seen to hold the resolved account here, neither of them can
+            # move its key or its profile before the release.
+            self._resolve_expecting(account_num, identity)
             # `add-token` takes no lock, so the key may have changed since the
             # read above.
             key = self._stored_api_key(account_num, email)

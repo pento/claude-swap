@@ -1316,6 +1316,24 @@ class ClaudeAccountSwitcher:
             record.get("organizationUuid", "") or "",
         )
 
+    def is_api_key_account(self, email: str, organization_uuid: str) -> bool:
+        """Whether the account ``resolve_account`` answered with this email
+        and organisation is an API-key account. False when no slot holds
+        that account.
+
+        Looked up by the account, not by its slot number, and in one read of
+        the account list: a slot number taken from an earlier read names
+        another account after a swap or move in another process.
+        """
+        data = self._get_sequence_data() or {}
+        for record in data.get("accounts", {}).values():
+            if (
+                record.get("email", "") == email
+                and (record.get("organizationUuid", "") or "") == organization_uuid
+            ):
+                return record.get("kind") == "api_key"
+        return False
+
     def set_alias(self, identifier: str, alias: str) -> tuple[str, str]:
         """Set (or rename) the alias for the account matching identifier.
 

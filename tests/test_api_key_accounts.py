@@ -211,6 +211,27 @@ class TestAddTokenApiKey:
         assert len(data["accounts"]) == 1
         assert s._read_account_credentials("1", "me@example.com") == OTHER_KEY
 
+    def test_the_kind_is_found_by_the_account_whatever_slot_holds_it(
+        self, temp_home: Path
+    ):
+        s = _linux_switcher()
+        s.add_account_from_token(API_KEY, slot=2)
+        s.add_account_from_token(SETUP_TOKEN, slot=1)
+        key_account = ("api-key-2@token.local", "")
+        token_account = ("setup-token-1@token.local", "")
+        assert s.is_api_key_account(*key_account)
+        assert not s.is_api_key_account(*token_account)
+
+        s.swap_accounts("1", "2")
+
+        assert s._account_kind("2") == "oauth"
+        assert s.is_api_key_account(*key_account)
+        assert not s.is_api_key_account(*token_account)
+        # The organisation is part of the account, and an unknown account is
+        # no API-key account.
+        assert not s.is_api_key_account(key_account[0], "org-uuid")
+        assert not s.is_api_key_account("nobody@example.com", "")
+
 
 class TestCrossKindCollision:
     def test_api_key_rejected_when_email_is_oauth(self, temp_home: Path):
@@ -1001,15 +1022,16 @@ class TestApiKeyValidation:
         self._assert_left_in_place(any_manager)
 
 
+@pytest.fixture
+def capture_exec(monkeypatch):
+    def fake_exec(self, claude_bin, claude_args, env):
+        raise _ExecCalled(claude_bin, [claude_bin, *claude_args], env)
+
+    monkeypatch.setattr(SessionManager, "_exec", fake_exec)
+    monkeypatch.setattr(session_mod.shutil, "which", lambda n: f"/fake/bin/{n}")
+
+
 class TestApiKeyRun:
-    @pytest.fixture
-    def capture_exec(self, monkeypatch):
-        def fake_exec(self, claude_bin, claude_args, env):
-            raise _ExecCalled(claude_bin, [claude_bin, *claude_args], env)
-
-        monkeypatch.setattr(SessionManager, "_exec", fake_exec)
-        monkeypatch.setattr(session_mod.shutil, "which", lambda n: f"/fake/bin/{n}")
-
     def test_default_login_still_gets_its_own_profile(
         self, any_manager, fake_status, capture_exec, monkeypatch, capsys
     ):
@@ -1039,6 +1061,226 @@ class TestApiKeyRun:
         assert block_real_keychain.data == {} or all(
             "Claude Code-" not in svc for svc, _ in block_real_keychain.data
         )
+
+
+# What a launch that found another account under its slot tells the user.
+RETRY = "run the command again"
+
+OAUTH_SLOT = "1"
+EMPTY_SLOT = "3"
+
+
+def _swap(mgr: SessionManager) -> None:
+    """`cswap swap 1 2`: slot 2 comes to hold the OAuth account."""
+    mgr.switcher.swap_accounts(OAUTH_SLOT, "2")
+
+
+def _move(mgr: SessionManager) -> None:
+    """`cswap move 2 3`: slot 2 comes to hold no account."""
+    mgr.switcher.move_account("2", EMPTY_SLOT)
+
+
+def _remove(mgr: SessionManager) -> None:
+    """`cswap remove 2`: slot 2 comes to hold no account, and the key is gone."""
+    mgr.switcher.remove_account("2", assume_yes=True)
+
+
+# Each way another terminal renumbers slot 2, with the slot the API-key
+# account is in afterwards.
+RENUMBERINGS = [
+    pytest.param(_swap, OAUTH_SLOT, id="swap"),
+    pytest.param(_move, EMPTY_SLOT, id="move"),
+]
+
+
+def _lands_after(monkeypatch, target, name: str, change, mgr) -> None:
+    """Let ``change`` land right after the first ``target.name`` returned."""
+    real = getattr(target, name)
+    pending = [change]
+
+    def then_change(*args, **kwargs):
+        result = real(*args, **kwargs)
+        while pending:
+            pending.pop()(mgr)
+        return result
+
+    monkeypatch.setattr(target, name, then_change)
+
+
+def _profile_items(store) -> list[str]:
+    """Keychain services of the items a Claude Code profile keeps: a session
+    profile's API key or login."""
+    return [service for service, _ in store.data if service.startswith("Claude Code-")]
+
+
+class TestApiKeyLaunchKeepsToTheAccountItResolved:
+    """An API-key launch settles on one account like any other launch.
+
+    `cswap swap` and `cswap move` renumber slots, and the stored key and the
+    profile path are both keyed by the slot number. Each test lets slot 2
+    change at one point of a launch that reads it more than once."""
+
+    @pytest.fixture
+    def manager(self, any_manager) -> SessionManager:
+        """The API-key account in slot 2 beside an OAuth account in slot 1."""
+        _oauth_slot(any_manager)
+        return any_manager
+
+    @pytest.mark.parametrize("renumber, _new_slot", RENUMBERINGS)
+    def test_slot_renumbered_between_run_and_setup_session(
+        self,
+        manager,
+        fake_status,
+        capture_exec,
+        block_real_keychain,
+        monkeypatch,
+        renumber,
+        _new_slot,
+    ):
+        email = _email(manager)
+        _lands_after(monkeypatch, manager.switcher, "resolve_account", renumber, manager)
+
+        # SessionError, not _ExecCalled: nothing may launch.
+        with pytest.raises(SessionError, match=RETRY) as exc:
+            manager.run("2", [], share=False, share_history=False)
+
+        assert email in str(exc.value)
+        assert not (manager.switcher.backup_dir / "sessions").exists()
+        assert _profile_items(block_real_keychain) == []
+
+    @pytest.mark.parametrize("renumber, new_slot", RENUMBERINGS)
+    def test_an_email_follows_its_account_to_the_new_slot(
+        self,
+        manager,
+        fake_status,
+        capture_exec,
+        monkeypatch,
+        capsys,
+        renumber,
+        new_slot,
+    ):
+        """An email names the account, so the renumbering changes only the
+        slot number. The launch is still an API-key one: the kind is the
+        account's, and slot 2 holds an OAuth account or nothing by then."""
+        email = _email(manager)
+        _lands_after(monkeypatch, manager.switcher, "resolve_account", renumber, manager)
+
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run(email, [], share=False, share_history=False)
+
+        profile = session_mod.session_dir_for(
+            manager.switcher.backup_dir, new_slot, email
+        )
+        assert exc.value.env["CLAUDE_CONFIG_DIR"] == str(profile)
+        assert session_mod.profile_api_key_state(profile, API_KEY) == "current"
+        out = capsys.readouterr().out
+        assert f"Account-{new_slot} ({email})" in out
+        assert "[session mode, API key]" in out
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            pytest.param(_swap, id="swap"),
+            pytest.param(_move, id="move"),
+            pytest.param(_remove, id="remove"),
+        ],
+    )
+    def test_slot_changed_before_the_stored_key_is_read(
+        self, manager, fake_status, block_real_keychain, monkeypatch, change
+    ):
+        """setup_session resolved the account and found it to be an API-key
+        one. Slot 2 then holds no key under its email any more, which reads
+        like a key that needs registering again. The account is fine, the
+        slot is not its."""
+        _lands_after(monkeypatch, manager.switcher, "is_api_key_account", change, manager)
+
+        with pytest.raises(SessionError, match=RETRY) as exc:
+            _setup(manager)
+
+        assert "add-token" not in str(exc.value)
+        assert not (manager.switcher.backup_dir / "sessions").exists()
+        assert _profile_items(block_real_keychain) == []
+
+    @pytest.mark.parametrize("renumber, _new_slot", RENUMBERINGS)
+    def test_slot_renumbered_before_the_bootstrap_lock(
+        self,
+        manager,
+        fake_status,
+        capture_exec,
+        block_real_keychain,
+        monkeypatch,
+        renumber,
+        _new_slot,
+    ):
+        """The key was read and the profile found not to hold it yet. The
+        renumbering lands before the lock under which it would be seeded."""
+        _lands_after(monkeypatch, session_mod, "profile_api_key_state", renumber, manager)
+
+        with pytest.raises(SessionError, match=RETRY) as exc:
+            manager.run("2", [], share=False, share_history=False)
+
+        assert "add-token" not in str(exc.value)
+        assert not (manager.switcher.backup_dir / "sessions").exists()
+        assert _profile_items(block_real_keychain) == []
+
+    @pytest.mark.parametrize("renumber, new_slot", RENUMBERINGS)
+    def test_slot_renumbered_under_the_reuse_check(
+        self,
+        manager,
+        fake_status,
+        capture_exec,
+        monkeypatch,
+        renumber,
+        new_slot,
+    ):
+        """The profile exists and passes, so the launch takes the path
+        without the lock. The renumbering moves the profile to the account's
+        new slot right after the probe accepted it, and the path the launch
+        was about to hand to claude is no profile any more."""
+        _setup(manager)
+        email = _email(manager)
+        reused = _profile(manager)
+        probes = fake_status.calls
+        _lands_after(monkeypatch, manager, "_session_validity", renumber, manager)
+
+        with pytest.raises(SessionError, match=RETRY):
+            manager.run("2", [], share=False, share_history=False)
+
+        # One probe, on the path without the lock, and nothing put back at
+        # the path the profile left.
+        assert fake_status.calls == probes + 1
+        assert not reused.exists()
+        assert session_mod.session_dir_for(
+            manager.switcher.backup_dir, new_slot, email
+        ).is_dir()
+
+    def test_expected_identity_that_matches_launches(
+        self, manager, fake_status, capture_exec
+    ):
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run(
+                "2",
+                [],
+                share=False,
+                share_history=False,
+                expected_identity=(_email(manager), ""),
+            )
+
+        assert exc.value.env["CLAUDE_CONFIG_DIR"] == str(_profile(manager))
+
+    def test_setup_session_refuses_another_identity(
+        self, manager, fake_status, block_real_keychain
+    ):
+        with pytest.raises(SessionError, match=RETRY):
+            manager.setup_session(
+                "2",
+                share=False,
+                share_history=False,
+                expected_identity=("someone@else.example", ""),
+            )
+
+        assert not _profile(manager).exists()
+        assert _profile_items(block_real_keychain) == []
 
 
 # ---------------------------------------------------------------------------
