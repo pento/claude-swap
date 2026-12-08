@@ -130,6 +130,116 @@ class TestAccountHeadroom:
         assert oauth.account_headroom(usage, ["ALL"]) == 3.0
 
 
+class TestAccountAvailability:
+    """account_availability: whether an account can serve requests now, and
+    when one at its limit can again."""
+
+    NOW = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc).timestamp()
+
+    def _at(self, seconds: float) -> str:
+        return datetime.fromtimestamp(self.NOW + seconds, tz=timezone.utc).isoformat()
+
+    def _availability(self, usage, models=()):
+        return oauth.account_availability(usage, self.NOW, models)
+
+    def test_under_every_limit_is_usable(self):
+        usage = {
+            "five_hour": {"pct": 99.0, "resets_at": self._at(600)},
+            "seven_day": {"pct": 50.0, "resets_at": self._at(86400)},
+        }
+        assert self._availability(usage) == oauth.Availability("usable")
+
+    @pytest.mark.parametrize("window", ["five_hour", "seven_day"])
+    def test_the_full_window_decides_when(self, window):
+        # The other window resets sooner, but it is not what holds the account.
+        other = "seven_day" if window == "five_hour" else "five_hour"
+        usage = {
+            window: {"pct": 100.0, "resets_at": self._at(7200)},
+            other: {"pct": 40.0, "resets_at": self._at(600)},
+        }
+        avail = self._availability(usage)
+        assert avail.state == "blocked"
+        assert avail.resets_at == self._at(7200)
+        assert avail.resets_ts == self.NOW + 7200
+
+    def test_two_full_windows_wait_for_the_later_reset(self):
+        usage = {
+            "five_hour": {"pct": 100.0, "resets_at": self._at(1800)},
+            "seven_day": {"pct": 100.0, "resets_at": self._at(3 * 86400)},
+        }
+        assert self._availability(usage).resets_at == self._at(3 * 86400)
+
+    def test_a_reset_that_has_passed_no_longer_blocks(self):
+        # Read before the reset: the 100% describes the window that ended.
+        usage = {
+            "five_hour": {"pct": 100.0, "resets_at": self._at(-60)},
+            "seven_day": {"pct": 30.0, "resets_at": self._at(86400)},
+        }
+        assert self._availability(usage) == oauth.Availability("usable")
+
+    def test_a_passed_reset_leaves_the_other_full_window_deciding(self):
+        usage = {
+            "five_hour": {"pct": 100.0, "resets_at": self._at(-60)},
+            "seven_day": {"pct": 100.0, "resets_at": self._at(86400)},
+        }
+        assert self._availability(usage).resets_at == self._at(86400)
+
+    @pytest.mark.parametrize("resets_at", [None, "", "not-a-date"])
+    def test_full_window_without_a_readable_reset_has_no_known_end(self, resets_at):
+        usage = {
+            "five_hour": {"pct": 100.0, "resets_at": resets_at},
+            "seven_day": {"pct": 100.0, "resets_at": self._at(86400)},
+        }
+        assert self._availability(usage) == oauth.Availability("blocked")
+
+    @pytest.mark.parametrize(
+        "usage",
+        [
+            None,
+            {},
+            {"spend": {"pct": 100.0}},
+            {"five_hour": {"pct": None}},
+            # An incomplete header-probe reading proves nothing.
+            {"five_hour": {"pct": 5.0}, "source": oauth.USAGE_SOURCE_HEADERS},
+        ],
+    )
+    def test_a_reading_without_windows_is_unknown_never_usable(self, usage):
+        assert self._availability(usage) == oauth.Availability("unknown")
+
+    def test_a_named_model_window_counts_like_any_other(self):
+        usage = {
+            "five_hour": {"pct": 10.0, "resets_at": self._at(600)},
+            "scoped": [{"name": "Fable", "pct": 100.0, "resets_at": self._at(5 * 86400)}],
+        }
+        assert self._availability(usage).state == "usable"
+        assert self._availability(usage, ("Fable",)).resets_at == self._at(5 * 86400)
+
+    def test_a_refused_probe_blocks_until_the_refusal_ends(self):
+        usage = {
+            "seven_day": {"pct": 20.0},
+            "source": oauth.USAGE_SOURCE_HEADERS,
+            "rejected": {"retry_after_s": 300, "resets_at": self._at(300)},
+        }
+        assert self._availability(usage).resets_at == self._at(300)
+
+    def test_an_ended_refusal_without_limits_is_unknown_not_usable(self):
+        # The refusal only said when to ask again; the reading has no 7d window.
+        usage = {
+            "five_hour": {"pct": 5.0},
+            "source": oauth.USAGE_SOURCE_HEADERS,
+            "rejected": {"retry_after_s": 300, "resets_at": self._at(-60)},
+        }
+        assert self._availability(usage) == oauth.Availability("unknown")
+
+    def test_an_ended_refusal_leaves_the_limits_deciding(self):
+        usage = {
+            "seven_day": {"pct": 20.0},
+            "source": oauth.USAGE_SOURCE_HEADERS,
+            "rejected": {"retry_after_s": 300, "resets_at": self._at(-60)},
+        }
+        assert self._availability(usage) == oauth.Availability("usable")
+
+
 class TestRelevantWindows:
     """Test relevant_windows — the canonical window source."""
 
@@ -836,7 +946,9 @@ class TestFetchUsageForAccount:
         resp.__exit__ = MagicMock(return_value=False)
         return resp
 
-    def test_refreshes_expired_token_before_usage_fetch(self):
+    def test_expired_token_is_refreshed_after_the_usage_endpoint_refuses_it(self):
+        """The usage request goes first even when the stored expiry has
+        passed; the refresh follows the server's 401."""
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
         credentials = self._make_credentials(expires_at=now_ms - 1_000)
 
@@ -847,12 +959,19 @@ class TestFetchUsageForAccount:
 
         usage_resp = self._make_usage_response()
         persist_mock = MagicMock()
+        order = []
 
         def mock_urlopen(req, timeout=0):
             if "oauth/token" in req.full_url:
+                order.append("token")
                 return token_resp
             if "oauth/usage" in req.full_url:
-                assert req.get_header("Authorization") == "Bearer new-access"
+                bearer = req.get_header("Authorization")
+                order.append(bearer)
+                if bearer == "Bearer old-access":
+                    raise urllib.error.HTTPError(
+                        req.full_url, 401, "Unauthorized", hdrs=None, fp=None,
+                    )
                 return usage_resp
             raise AssertionError(f"Unexpected URL: {req.full_url}")
 
@@ -863,6 +982,7 @@ class TestFetchUsageForAccount:
                 persist_credentials=persist_mock,
             )
 
+        assert order == ["Bearer old-access", "token", "Bearer new-access"]
         assert result is not None
         assert result["five_hour"]["pct"] == 12.0
         persist_mock.assert_called_once()
@@ -986,6 +1106,10 @@ class TestFetchUsageForAccount:
                 assert "scope" not in body
                 return token_resp
             if "oauth/usage" in req.full_url:
+                if req.get_header("Authorization") == "Bearer old-access":
+                    raise urllib.error.HTTPError(
+                        req.full_url, 401, "Unauthorized", hdrs=None, fp=None,
+                    )
                 return usage_resp
             raise AssertionError(f"Unexpected URL: {req.full_url}")
 
@@ -2140,16 +2264,25 @@ class TestInvalidGrantPropagation:
             "expiresAt": future_ms,
         }})
 
-    def test_proactive_refresh_invalid_grant_short_circuits(self):
-        """Expired token + dead refresh: report invalid_grant without hitting usage."""
+    def test_expired_token_with_a_dead_refresh_is_permanent(self):
+        """Expired token, server 401, dead refresh: invalid_grant, and the
+        usage endpoint is not asked a second time."""
+        err = urllib.error.HTTPError(
+            "https://api.anthropic.com/api/oauth/usage", 401, "Unauthorized",
+            hdrs=None, fp=None,
+        )
         with patch("claude_swap.oauth.try_refresh_oauth_credentials",
                    return_value=oauth.RefreshOutcome(None, "invalid_grant")), \
-             patch("claude_swap.oauth.request_usage_data") as usage:
+             patch("claude_swap.oauth.request_usage_data",
+                   side_effect=err) as usage:
             outcome = oauth.try_fetch_usage_for_account(
                 "1", "a@b.c", self._expired_credentials(), is_active=False,
             )
         assert outcome.error == "invalid_grant"
-        usage.assert_not_called()  # no pointless 401/429 on a lost cause
+        assert outcome.struck_fp == oauth.credential_fingerprint(
+            self._expired_credentials()
+        )
+        usage.assert_called_once()
 
     def test_401_retry_invalid_grant_is_permanent(self):
         """Valid-looking token, server 401, dead refresh → invalid_grant."""
@@ -2211,6 +2344,50 @@ class TestCredentialFingerprint:
 
     def test_empty_input_is_none(self):
         assert oauth.credential_fingerprint("") is None
+
+
+class TestLoginAccountIds:
+    """The account ids Claude Code stores inside a login at sign-in."""
+
+    @staticmethod
+    def _login(**fields) -> str:
+        return json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-a", "refreshToken": "rt-a", **fields,
+        }})
+
+    def test_both_ids(self):
+        login = self._login(accountUuid="acct-1", organizationUuid="org-1")
+        assert oauth.login_account_ids(login) == ("acct-1", "org-1")
+
+    def test_account_without_an_organisation(self):
+        assert oauth.login_account_ids(self._login(accountUuid="acct-1")) == (
+            "acct-1", "",
+        )
+        login = self._login(accountUuid="acct-1", organizationUuid=None)
+        assert oauth.login_account_ids(login) == ("acct-1", "")
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {},
+            {"organizationUuid": "org-1"},
+            {"accountUuid": ""},
+            {"accountUuid": "   "},
+            {"accountUuid": None},
+            {"accountUuid": 7},
+        ],
+        ids=["none", "organisation-only", "empty", "blank", "null", "number"],
+    )
+    def test_no_account_uuid_is_none(self, fields):
+        assert oauth.login_account_ids(self._login(**fields)) is None
+
+    @pytest.mark.parametrize(
+        "credentials",
+        ["", "sk-ant-api03-xyz", "[]", json.dumps({"mcpOAuth": {}})],
+        ids=["empty", "api-key", "not-an-object", "no-login"],
+    )
+    def test_not_a_login_is_none(self, credentials):
+        assert oauth.login_account_ids(credentials) is None
 
 
 class TestTokenAccountParsing:
@@ -2526,51 +2703,107 @@ class TestNoRefreshTokenStructuralGuard:
         assert out.error == "transient"
 
 
-class TestConsumeBusyIsDeterministic:
-    """A busy consume gate must not fall through to a guaranteed 401.
+def _usage_refused() -> urllib.error.HTTPError:
+    """The usage endpoint's answer to an expired access token."""
+    return urllib.error.HTTPError(
+        "https://api.anthropic.com/api/oauth/usage", 401, "Unauthorized",
+        hdrs=None, fp=None,
+    )
 
-    `consume-busy` means another process holds the gate — the token in hand is
-    known-expired, so calling the usage endpoint with it 401s every time, and
-    the retry re-enters the gate and gets busy again. The kind then arrives as
-    generic "refresh-failed", hiding the distinct kind this PR added and
-    spending a request per pass to learn nothing.
+
+_EXPIRED = json.dumps({
+    "claudeAiOauth": {
+        "accessToken": "expired",
+        "refreshToken": "r",
+        "expiresAt": 1,  # long past
+    }
+})
+
+
+class TestUsageRequestGoesBeforeTheRefresh:
+    """A refresh token is spent once it is sent, so an inactive account's
+    token is refreshed only after the usage endpoint has answered 401. A
+    request that fails on the way is the sign of a network that would lose
+    the refresh's reply too (issue #596)."""
+
+    @pytest.mark.parametrize(
+        "failure, kind",
+        [
+            (TimeoutError("timed out"), "timeout"),
+            (urllib.error.URLError("unreachable"), "network"),
+            (urllib.error.HTTPError(
+                "https://api.anthropic.com/api/oauth/usage", 429, "Too Many",
+                hdrs=None, fp=None,
+            ), "http-429"),
+            (urllib.error.HTTPError(
+                "https://api.anthropic.com/api/oauth/usage", 503, "Unavailable",
+                hdrs=None, fp=None,
+            ), "http-503"),
+        ],
+        ids=["timeout", "unreachable", "rate-limited", "server-error"],
+    )
+    def test_no_refresh_when_the_usage_request_gets_no_401(self, failure, kind):
+        gate = MagicMock()
+        with patch("claude_swap.oauth.request_usage_data", side_effect=failure), \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials") as post:
+            out = oauth.try_fetch_usage_for_account(
+                "1", "a@example.com", _EXPIRED, is_active=False,
+                refresh_via=gate,
+            )
+        gate.assert_not_called()
+        post.assert_not_called()
+        assert out.usage is None
+        assert out.error == kind
+        assert out.struck_fp is None
+
+    def test_a_token_the_server_still_takes_is_not_refreshed(self):
+        """The stored expiry has passed, but the answer is what counts."""
+        gate = MagicMock()
+        with patch("claude_swap.oauth.request_usage_data",
+                   return_value={"five_hour": {"utilization": 7}}):
+            out = oauth.try_fetch_usage_for_account(
+                "1", "a@example.com", _EXPIRED, is_active=False,
+                refresh_via=gate,
+            )
+        gate.assert_not_called()
+        assert out.error is None
+        assert out.usage is not None
+
+    def test_one_refresh_attempt_per_call(self):
+        """A refresh that ends without an answer is not tried again in the
+        same pass: the store's backoff paces the next one."""
+        gate = MagicMock(return_value=oauth.RefreshOutcome(None, "transient"))
+        with patch("claude_swap.oauth.request_usage_data",
+                   side_effect=_usage_refused()) as usage:
+            out = oauth.try_fetch_usage_for_account(
+                "1", "a@example.com", _EXPIRED, is_active=False,
+                refresh_via=gate,
+            )
+        gate.assert_called_once()
+        usage.assert_called_once()
+        assert out.error == "refresh-failed"
+        assert out.struck_fp is None
+
+
+class TestConsumeBusyIsDeterministic:
+    """A gate refusal keeps its own kind instead of "refresh-failed".
+
+    `consume-busy` means another process holds the gate; `live-login` means
+    the live login holds the same grant. Neither is a verdict on the token,
+    each has its own note, and the usage endpoint is not asked again.
     """
 
-    def test_a_busy_gate_does_not_spend_a_doomed_request(self):
-        creds = json.dumps({
-            "claudeAiOauth": {
-                "accessToken": "expired",
-                "refreshToken": "r",
-                "expiresAt": 1,  # long past
-            }
-        })
-        with patch("claude_swap.oauth.request_usage_data") as usage:
+    @pytest.mark.parametrize("kind", ["consume-busy", "live-login"])
+    def test_a_gate_refusal_keeps_its_kind_and_asks_once(self, kind):
+        with patch("claude_swap.oauth.request_usage_data",
+                   side_effect=_usage_refused()) as usage:
             out = oauth.try_fetch_usage_for_account(
-                "1", "a@example.com", creds, is_active=False,
-                refresh_via=lambda *_: oauth.RefreshOutcome(None, "consume-busy"),
+                "1", "a@example.com", _EXPIRED, is_active=False,
+                refresh_via=lambda *_: oauth.RefreshOutcome(None, kind),
             )
-        assert out.error == "consume-busy", out.error
-        usage.assert_not_called()
-
-    def test_a_grant_left_to_the_live_login_does_not_spend_a_doomed_request(self):
-        """The gate declines a grant the live login holds. The token in hand
-        is still expired, and the retry after its 401 would be declined the
-        same way."""
-        creds = json.dumps({
-            "claudeAiOauth": {
-                "accessToken": "expired",
-                "refreshToken": "r",
-                "expiresAt": 1,  # long past
-            }
-        })
-        with patch("claude_swap.oauth.request_usage_data") as usage:
-            out = oauth.try_fetch_usage_for_account(
-                "1", "a@example.com", creds, is_active=False,
-                refresh_via=lambda *_: oauth.RefreshOutcome(None, "live-login"),
-            )
-        assert out.error == "live-login", out.error
+        assert out.error == kind, out.error
         assert out.struck_fp is None
-        usage.assert_not_called()
+        usage.assert_called_once()
 
     def test_every_deterministic_kind_has_a_note(self):
         """The reason these kinds stay distinct is the note they carry.
