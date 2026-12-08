@@ -4202,12 +4202,14 @@ class ClaudeAccountSwitcher:
         """The one slot a login carrying these ids belongs to, else None.
 
         When the uuid fits several slots, only a slot that records the
-        login's own organisation is named.
+        login's own organisation is named. An Anthropic-profile slot stores
+        no login, so it is never named, whatever uuid its record carries.
         """
         accounts = data.get("accounts", {})
         fits = [
             num for num, account in accounts.items()
-            if cls._login_ids_fit_slot(account, account_uuid, organization_uuid)
+            if not anthropic_profile.is_profile_record(account)
+            and cls._login_ids_fit_slot(account, account_uuid, organization_uuid)
         ]
         if len(fits) > 1:
             fits = [
@@ -4243,6 +4245,13 @@ class ClaudeAccountSwitcher:
         the label says. The answer is None when that leaves no slot: the
         login is then not a managed account's.
 
+        An Anthropic-profile slot (``anthropic_profile``) is never the answer
+        either. It stores no login and is for ``cswap run`` only, so all
+        three steps leave it out: the ids (``_slot_for_login_ids``), the
+        backup search, and the label (``_find_login_slot``), under which a
+        config that names a profile slot's address and organisation names no
+        slot.
+
         The label alone answers when the live store cannot be read for
         certain (a read error, nothing stored, or a Keychain failure that a
         fallback file covered), and with ``CLAUDE_SECURESTORAGE_CONFIG_DIR``
@@ -4256,8 +4265,12 @@ class ClaudeAccountSwitcher:
         ``_live_identity_matches``, ``_classify_outgoing_credential``) are
         separate from it.
         """
-        label_slot = self._find_account_slot(data, *identity)
-        accounts = data.get("accounts", {})
+        accounts = {
+            num: account
+            for num, account in data.get("accounts", {}).items()
+            if not anthropic_profile.is_profile_record(account)
+        }
+        label_slot = self._find_login_slot(data, *identity)
         if not accounts or os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR"):
             return label_slot, None
         try:
@@ -8389,7 +8402,7 @@ class ClaudeAccountSwitcher:
             layout = self._bar_layout(indent=2, blocks=[(entry, login_expires_at)])
             for line in _usage_entry_lines(entry, login_expires_at, account_num, layout):
                 print(f"  {line}")
-        elif self._find_account_slot(data, current_email, current_org_uuid):
+        elif self._find_login_slot(data, current_email, current_org_uuid):
             # The config names a managed account, and the login is not its.
             print(
                 f"{bolded('Status:')} "

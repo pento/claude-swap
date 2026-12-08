@@ -968,11 +968,157 @@ class TestIdentityClash:
         _seed_oauth_slot(switcher, "1", "one@example.com")
         switcher.add_profile_account("mythos", slot=6, email="person@example.com")
 
+    IDENTITY = ("person@example.com", "org-console")
+
+    @staticmethod
+    def _live_login(temp_home: Path, creds: str | None = None, **ids: str) -> None:
+        """Put ``creds`` in the live store, by default a login no slot
+        stores; ``ids`` are the account ids Claude Code writes beside the
+        tokens."""
+        if creds is None:
+            creds = json.dumps({"claudeAiOauth": {
+                "accessToken": "live-tok", "refreshToken": "live-rtok",
+                "expiresAt": 9, **ids,
+            }})
+        live = temp_home / ".claude" / ".credentials.json"
+        live.parent.mkdir(parents=True, exist_ok=True)
+        live.write_text(creds)
+
     def test_the_live_login_is_not_the_profile_slot(self, switcher, temp_home):
         self._clash(switcher, temp_home)
         assert switcher.current_account_number() is None
         info = {row[0]: row[4] for row in switcher._build_accounts_info()}
         assert info[6] is False
+
+    def test_a_live_login_no_slot_stores_is_not_the_profile_slot(
+        self, switcher, temp_home
+    ):
+        """The label is the last thing asked when neither the login's ids nor
+        a backup name a slot, and it names the profile slot."""
+        self._clash(switcher, temp_home)
+        self._live_login(temp_home)
+        assert switcher.current_account_number() is None
+
+    def test_ids_in_the_live_login_do_not_name_the_profile_slot(
+        self, switcher, temp_home
+    ):
+        """An imported profile record keeps whatever ``uuid`` the file gave
+        it, so the login's own ids can fit it."""
+        self._clash(switcher, temp_home)
+        data = switcher._get_sequence_data()
+        data["accounts"]["6"]["uuid"] = "uuid-p"
+        switcher._write_json(switcher.sequence_file, data)
+        self._live_login(
+            temp_home, accountUuid="uuid-p", organizationUuid="org-console"
+        )
+        assert switcher._slot_for_login_ids(data, "uuid-p", "org-console") is None
+        assert switcher.current_account_number() is None
+
+    def test_another_credential_store_does_not_make_it_the_live_login(
+        self, switcher, temp_home, monkeypatch
+    ):
+        self._clash(switcher, temp_home)
+        self._live_login(temp_home)
+        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "/elsewhere")
+        assert switcher.current_account_number() is None
+
+    def test_the_slot_that_stores_the_live_login_is_still_found(
+        self, switcher, temp_home
+    ):
+        """The label names the profile slot while the live store holds slot
+        1's login: slot 1 is the active one."""
+        self._clash(switcher, temp_home)
+        self._live_login(temp_home, OAUTH_CREDS)
+        assert switcher.current_account_number() == "1"
+        assert switcher.live_login_account(self.IDENTITY) == ("one@example.com", "")
+
+    def test_cswap_run_does_not_take_it_for_the_default_login(
+        self, switcher, temp_home
+    ):
+        self._clash(switcher, temp_home)
+        self._live_login(temp_home)
+        assert switcher.live_login_account(self.IDENTITY) is None
+
+    def test_status_reports_an_unmanaged_login(self, switcher, temp_home, capsys):
+        self._clash(switcher, temp_home)
+        self._live_login(temp_home)
+        assert switcher.status(json_output=True)["active"] == {
+            "email": "person@example.com", "managed": False,
+        }
+        switcher.status()
+        out = capsys.readouterr().out
+        assert "person@example.com (not managed)" in out
+        assert "Account-6" not in out
+
+    def test_rotation_starts_from_the_recorded_active_slot(
+        self, switcher, temp_home, monkeypatch
+    ):
+        """Anchored on the profile slot, the rotation would wrap round to
+        slot 1, the slot the user is already on."""
+        self._clash(switcher, temp_home)
+        _seed_oauth_slot(switcher, "2", "two@example.com")
+        data = switcher._get_sequence_data()
+        data["activeAccountNumber"] = 1
+        switcher._write_json(switcher.sequence_file, data)
+        self._live_login(temp_home)
+        targets = []
+        monkeypatch.setattr(
+            switcher, "_perform_switch",
+            lambda target, **_k: targets.append(target) or {
+                "from": None, "to": None, "warnings": [],
+            },
+        )
+        switcher.switch()
+        assert targets == ["2"]
+
+    def test_switch_to_it_is_refused_not_taken_for_already_there(
+        self, switcher, temp_home
+    ):
+        """The refusal comes before the question of which slot is active, so
+        a config that names the profile slot's label does not turn the
+        switch into a silent no-op."""
+        self._clash(switcher, temp_home)
+        self._live_login(temp_home)
+        with pytest.raises(SwitchError, match="cswap run"):
+            switcher.switch_to("6", json_output=True)
+
+    def test_export_puts_the_live_login_in_no_entry(self, switcher, temp_home):
+        self._clash(switcher, temp_home)
+        self._live_login(temp_home)
+        out = temp_home / "export.json"
+        export_accounts(switcher, str(out))
+        envelope = json.loads(out.read_text())
+        (entry,) = envelope["profiles"]
+        assert "credentials" not in entry and "config" not in entry
+        (login,) = envelope["accounts"]
+        assert login["credentials"] == json.loads(OAUTH_CREDS)
+        assert "live-tok" not in out.read_text()
+
+    def test_import_does_not_call_it_the_live_login(
+        self, switcher, temp_home, capsys
+    ):
+        """The note about the live login names the command that activates a
+        stored login, which a profile slot has none of."""
+        (temp_home / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {
+                "emailAddress": "person@example.com",
+                "accountUuid": "uuid-p",
+                "organizationUuid": "org-console",
+            }
+        }))
+        src = temp_home / "profile.json"
+        src.write_text(json.dumps({
+            "version": 1, "accounts": [], "profiles": [{
+                "number": 6, "email": "person@example.com",
+                "organizationUuid": "org-console",
+                "kind": "profile", "profile": "mythos",
+            }],
+        }))
+        import_accounts(switcher, str(src))
+        assert switcher._get_sequence_data()["accounts"]["6"]["kind"] == "profile"
+        err = capsys.readouterr().err
+        assert "Imported person@example.com" in err
+        assert "current live login" not in err
 
     def test_a_switch_does_not_back_the_live_login_up_into_it(
         self, switcher, temp_home, monkeypatch
