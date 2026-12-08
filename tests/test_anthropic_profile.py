@@ -719,7 +719,7 @@ class TestProfileEnvDoesNotLeak:
         monkeypatch.setattr(
             SessionManager,
             "setup_session",
-            lambda self, identifier, share, share_history=None: (
+            lambda self, identifier, share, share_history=None, expected_identity=None: (
                 session_dir, "1", "me@example.com"
             ),
         )

@@ -440,6 +440,27 @@ def _local_part(email: str, limit: int = 12) -> str:
     return local
 
 
+def _scoped_weekly_stand_in(usage: dict, now: float) -> str | None:
+    """The 7d slot's figure for an account with no overall weekly window.
+
+    Team and Enterprise seats report ``seven_day`` as null; their only weekly
+    limit is a per-model ``scoped`` window (#476). The fullest one whose reset
+    lies ahead stands in, named so it is not read as an overall weekly cap:
+    ``"Fable 12%"``. Only when the usage has no ``seven_day`` window at all.
+    """
+    if isinstance(usage.get("seven_day"), dict):
+        return None
+    scoped = [
+        w for w in usage.get("scoped") or []
+        if isinstance(w, dict) and w.get("name") and isinstance(w.get("pct"), (int, float))
+    ]
+    if not scoped:
+        return None
+    window = max(scoped, key=lambda w: (not oauth.window_reset_passed(w, now), w["pct"]))
+    figure = _title_figure(window, now)
+    return f"{window['name']} {figure}" if figure is not None else None
+
+
 def format_title(
     active_email: str | None,
     active_usage: dict | str | None,
@@ -470,6 +491,10 @@ def format_title(
             figure = _title_figure(windows.get(key), now)
             if figure is not None:
                 segments.append(figure)
+            elif key == "seven_day" and not settings.title_scoped:
+                fallback = _scoped_weekly_stand_in(windows, now)
+                if fallback is not None:
+                    segments.append(fallback)
     if settings.title_scoped:
         # Per-model weekly limits (e.g. Fable), same shape as the dropdown
         # rows; named so multiple scoped models stay distinguishable.
@@ -798,6 +823,7 @@ def run(switcher) -> int:
             self._refreshing = False
             self._config_path = switcher._get_claude_config_path()
             self._config_mtime = 0.0
+            self._config_email: str | None = None  # the account the config last named
             self._last_usage_log: dict = {}  # account num -> last-logged (5h, 7d) key
             # Auto-switch engine (the same one `cswap auto` runs), hosted in a
             # background thread while enabled.
@@ -912,12 +938,16 @@ def run(switcher) -> int:
 
         def _detect_active_change(self):
             # Reflect account switches from any source (menu, CLI, auto engine)
-            # within ~1s. Detecting *which* account is active is a cheap local
-            # read of ~/.claude.json -- no Keychain or usage API -- so we can do
-            # it on every tick. We gate the read on the file's mtime (a cheap
+            # within ~1s. A switch rewrites the account ~/.claude.json names,
+            # and reading that is cheap -- no Keychain or usage API -- so we can
+            # do it on every tick. We gate the read on the file's mtime (a cheap
             # stat) so a large config isn't parsed each second, and only kick a
-            # refresh when the active email actually changed (Claude Code rewrites
-            # this file often for unrelated reasons).
+            # refresh when the named email actually changed (Claude Code rewrites
+            # this file often for unrelated reasons). The refresh then reads
+            # which account is active from the login. The name is compared
+            # with the last name seen, not with the active account: the two
+            # can differ for as long as another host's relabel stands, and
+            # every rewrite of the file would start a refresh.
             if self._refreshing:
                 return  # a worker is already in-flight; it refreshes the marker
             try:
@@ -929,7 +959,8 @@ def run(switcher) -> int:
             self._config_mtime = mtime
             current = self.switcher._get_current_account()
             email = current[0] if current else None
-            if email and email != self.snapshot.get("active_email"):
+            if email and email != self._config_email:
+                self._config_email = email
                 self.refresh_async()
 
         # ---- auto-switch engine ----------------------------------------------
@@ -1263,9 +1294,11 @@ def run(switcher) -> int:
 
         def _make_remove(self, num):
             def cb(_sender):
+                desktop_note = self.switcher.desktop_removal_note(str(num))
                 if rumps.alert(
                     title="Remove account",
-                    message=f"Remove account {num}?",
+                    message=f"Remove account {num}?"
+                    + (f"\n\n{desktop_note}" if desktop_note else ""),
                     ok="Remove",
                     cancel="Cancel",
                 ) == 1:  # 1 == OK

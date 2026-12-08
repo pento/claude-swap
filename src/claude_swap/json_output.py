@@ -425,10 +425,12 @@ def account_row(
     policy: AccountPolicy = AccountPolicy(),
     login_expires_at: str | None = None,
     subscription_plan: dict | None = None,
+    usable_at: str | None = None,
     profile: dict | None = None,
 ) -> dict:
     """A full account row for ``--list``. ``backoff_until`` is the live
-    backoff only; a lapsed one is the caller's to withhold. ``profile``
+    backoff only; a lapsed one is the caller's to withhold. ``usable_at`` is
+    ``oauth.Availability.resets_at`` for an account at its limit. ``profile``
     carries an Anthropic-profile slot's fields (``profile_fields``)."""
     status, usage = usage_fields(usage_entry, usage_fetched_at)
     row = {
@@ -461,6 +463,10 @@ def account_row(
     # (see ``subscription``); a slot never fetched emits no key at all.
     if subscription_plan:
         row["plan"] = subscription_plan_fields(subscription_plan)
+    # Additive field: when an account at its limit can serve requests again,
+    # the ``resetsAt`` of the last full window to reset; absent otherwise.
+    if usable_at:
+        row["usableAt"] = usable_at
     # Additive fields: only an Anthropic-profile slot carries them.
     if profile:
         row.update(profile)
