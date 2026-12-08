@@ -2142,6 +2142,29 @@ class TestRun:
             separators=(",", ":"),
         )
 
+    def test_declaration_is_all_a_session_launch_adds_to_the_probe_env(
+        self, manager, capture_exec, auth_status_tracks_seed, refresh_rotates,
+        monkeypatch, tmp_path,
+    ):
+        """The launch runs on the environment the probes validated, with the
+        credential-store override dropped from it, and declares itself."""
+        monkeypatch.setattr(session_mod, "_launch_prog", lambda: "cswap")
+        monkeypatch.delenv("CSWAP_LAUNCH", raising=False)
+        monkeypatch.setenv(
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR", str(tmp_path / "another-store")
+        )
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [])
+
+        env = dict(exc.value.env)
+        assert self._declared(env)["argv"] == ["cswap", "run", ACCOUNT_EMAIL, "--"]
+        assert "CLAUDE_SECURESTORAGE_CONFIG_DIR" not in env
+        del env["CSWAP_LAUNCH"]
+        session_dir = session_dir_for(
+            manager.switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert env == _probe_env(session_dir)
+
     def test_declared_flags_are_rebuilt_from_the_choices(
         self, manager, capture_exec, auth_status_tracks_seed, refresh_rotates,
         monkeypatch,
