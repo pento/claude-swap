@@ -284,6 +284,11 @@ SENTINEL_NOTES = {
     USAGE_RELOGIN_REQUIRED: "re-login needed — refresh token dead; run: cswap login",
 }
 
+#: Sentinels that say what an account is, not that something is wrong with
+#: it. Every view draws their note in its neutral colour, not as a warning,
+#: and puts no "last seen" line under it.
+QUIET_SENTINELS = (USAGE_API_KEY, USAGE_ANTHROPIC_PROFILE)
+
 
 def sentinel_note(sentinel: str, account_num: str | int | None = None) -> str:
     """The note shown under an account in a sentinel state.
@@ -339,9 +344,14 @@ def _plan_marker(record: dict | None, now: float) -> str:
 def _profile_lines(
     account_num: str, name: str, state: anthropic_profile.ProfileState,
     now: float | None = None,
+    layout: BarLayout | None = None,
 ) -> list[str]:
     """Styled lines (sans indent) for an Anthropic-profile slot in ``list``:
-    what it is, then whether the profile is signed in. Never a token."""
+    what it is, then whether the profile is signed in. Never a token.
+
+    With a ``layout`` (stdout is a terminal) the same two lines are drawn in
+    the bar layout's neutral colour, as an API key's note is: being for
+    ``cswap run`` only is what the slot is, not a fault to warn about."""
     now = time.time() if now is None else now
     if not state.signed_in:
         detail = f"not signed in · run: cswap run {account_num}, then /login"
@@ -354,10 +364,19 @@ def _profile_lines(
         )
     else:
         detail = "signed in · token expired; Claude Code refreshes it on launch"
-    return [
-        dimmed(f"Anthropic profile {name} · cswap run only"),
-        f"{dimmed('└')} {muted(detail)}",
-    ]
+    head = f"Anthropic profile {name} · cswap run only"
+    if layout is not None:
+        from rich.text import Text
+
+        from claude_swap import list_view
+
+        neutral = layout.palette.muted
+        lines = [
+            Text(head, style=neutral),
+            *list_view.tree([Text(detail, style=neutral)]),
+        ]
+        return [list_view.to_ansi(t) for t in lines]
+    return [dimmed(head), f"{dimmed('└')} {muted(detail)}"]
 
 
 _AVAILABILITY_RANK = {"usable": 0, "blocked": 1, "unknown": 2}
@@ -430,7 +449,7 @@ def _usage_entry_lines(
         out = [dimmed(sentinel_note(entry.sentinel, account_num))]
         last_seen = last_seen_note(entry)
         children = []
-        if last_seen is not None and entry.sentinel != USAGE_API_KEY:
+        if last_seen is not None and entry.sentinel not in QUIET_SENTINELS:
             children.append(muted(last_seen))
         if login_line is not None:
             children.append(login_line)
@@ -491,7 +510,8 @@ def _bar_entry_lines(
     """``_usage_entry_lines`` in the bar layout (``list_view``): the same
     branches and wording, with a bar per window and the states coloured:
     re-login and an expired login critical, an unavailable or old reading
-    in the warn colour, an API key neutral, a stale reading's bars dimmed.
+    in the warn colour, an API key and an Anthropic profile
+    (``QUIET_SENTINELS``) neutral, a stale reading's bars dimmed.
 
     Rich and ``list_view`` load here, on the terminal path only, so every
     other command keeps its import time."""
@@ -514,14 +534,14 @@ def _bar_entry_lines(
     if entry.sentinel is not None:
         if quarantined:
             style = pal.sev_crit
-        elif entry.sentinel == USAGE_API_KEY:
+        elif entry.sentinel in QUIET_SENTINELS:
             style = pal.muted
         else:
             style = pal.sev_warn
         head = Text(sentinel_note(entry.sentinel, account_num), style=style)
         children = []
         last_seen = last_seen_note(entry)
-        if last_seen is not None and entry.sentinel != USAGE_API_KEY:
+        if last_seen is not None and entry.sentinel not in QUIET_SENTINELS:
             children.append(Text(last_seen, style=pal.muted))
         if compact_login is not None:
             children.append(compact_login)
@@ -8174,6 +8194,7 @@ class ClaudeAccountSwitcher:
                 usage_lines = _profile_lines(
                     str(num), profile_name,
                     anthropic_profile.read_profile_state(profile_name),
+                    layout=layout,
                 )
             else:
                 usage_lines = _usage_entry_lines(
