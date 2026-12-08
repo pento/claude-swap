@@ -2213,6 +2213,29 @@ class TestRun:
             "cswap", "run", "2", "--",
         ]
 
+    def test_declared_account_is_the_slot_when_two_accounts_share_the_email(
+        self, one_email_two_accounts, monkeypatch
+    ):
+        """The email alone is ambiguous then, which the resolver refuses."""
+        monkeypatch.setattr(session_mod, "_launch_prog", lambda: "cswap")
+        manager = SessionManager(one_email_two_accounts)
+        assert manager._launch_words("2", ACCOUNT_EMAIL, True, None, False) == [
+            "cswap", "run", "2", "--",
+        ]
+
+    def test_launch_handed_an_expected_identity_declares_that_account(
+        self, manager, capture_exec, auth_status_tracks_seed, refresh_rotates,
+        monkeypatch,
+    ):
+        """A directory mapping hands over a slot and the account expected in
+        it. The launch that goes ahead is declared by that account's email."""
+        monkeypatch.setattr(session_mod, "_launch_prog", lambda: "cswap")
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [], expected_identity=(ACCOUNT_EMAIL, ORG_UUID))
+        assert self._declared(exc.value.env)["argv"] == [
+            "cswap", "run", ACCOUNT_EMAIL, "--",
+        ]
+
     def test_fast_path_declares_launch(
         self, manager, capture_exec, monkeypatch
     ):
@@ -2475,6 +2498,31 @@ class TestRunLaunchesTheAccountItResolved:
             two_accounts.backup_dir, new_slot, ACCOUNT_EMAIL
         )
         assert read_session_identity(session_dir) == (ACCOUNT_EMAIL, ORG_UUID)
+
+    @pytest.mark.parametrize("renumber, _new_slot", RENUMBERINGS)
+    def test_a_renumbered_launch_by_email_declares_the_email(
+        self,
+        two_accounts,
+        capture_exec,
+        auth_status_reads_profile,
+        gate,
+        monkeypatch,
+        renumber,
+        _new_slot,
+    ):
+        """The launch goes ahead on the slot the account moved to. The slot
+        it resolved first names another account by then, or none, so the
+        declaration must not fall back to it."""
+        monkeypatch.setattr(session_mod, "_launch_prog", lambda: "cswap")
+        manager = SessionManager(two_accounts)
+        _after_first_resolve(monkeypatch, two_accounts, renumber)
+
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run(ACCOUNT_EMAIL, [])
+
+        assert json.loads(exc.value.env["CSWAP_LAUNCH"])["argv"] == [
+            "cswap", "run", ACCOUNT_EMAIL, "--",
+        ]
 
     def test_unknown_slot_is_not_called_a_renumbering(self, two_accounts, capture_exec):
         """Nothing was settled on, so there is nothing to retry: the
