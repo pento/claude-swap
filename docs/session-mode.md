@@ -106,11 +106,11 @@ If several machines share one home directory, see [Shared home directories](../R
 
 `CLAUDE_SECURESTORAGE_CONFIG_DIR` is removed too, with a warning. While it is set, Claude Code reads its login from the credential store that variable names, not from the session profile.
 
-The plain `claude` launches described above get your environment unchanged.
+The plain `claude` launches described above get your environment unchanged apart from `CSWAP_LAUNCH`, described next.
 
 ## Launch declaration
 
-Every launch on this page starts Claude Code with `CSWAP_LAUNCH` in its environment. It is for a tool that has to start that Claude Code again later, such as a session manager restoring a terminal. The value is one line of JSON:
+Every launch on this page, the plain `claude` ones included, starts Claude Code with `CSWAP_LAUNCH` in its environment. It is for a tool that has to start that Claude Code again later, such as a session manager restoring a terminal. The value is one line of JSON:
 
 ```json
 {"v":1,"argv":["cswap","run","user@example.com","--"],"pid":4242}

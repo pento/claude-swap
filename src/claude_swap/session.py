@@ -1123,9 +1123,10 @@ class SessionManager:
 
         Used by `cswap run` (no account, no ``--require-session``) when the
         cwd has no mapping, or its mapped account no longer exists. Equivalent
-        to typing `claude` directly: the unmodified environment is passed
-        through (no session profile, no auth-override scrubbing), so whatever
-        the default login resolves to is what runs.
+        to typing `claude` directly: the environment is passed through as it
+        is apart from the launch declaration (no session profile, no
+        auth-override scrubbing), so whatever the default login resolves to
+        is what runs.
         """
         claude_bin = shutil.which("claude")
         if not claude_bin:
