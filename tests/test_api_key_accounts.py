@@ -1062,6 +1062,36 @@ class TestApiKeyRun:
             "Claude Code-" not in svc for svc, _ in block_real_keychain.data
         )
 
+    @pytest.mark.parametrize("preset", [False, True])
+    def test_the_default_login_is_not_read(
+        self, any_manager, fake_status, capture_exec, monkeypatch, capsys, tmp_path, preset
+    ):
+        """An API-key account has no same-account fast path, so its launch
+        reads neither the account the default profile's config names nor the
+        login that profile holds, whether or not CLAUDE_CONFIG_DIR is set."""
+
+        def read(*a, **k):
+            raise AssertionError("the default login was read")
+
+        for name in (
+            "_default_login_identity",
+            "_default_login_account",
+            "_default_login_signed_out",
+        ):
+            monkeypatch.setattr(any_manager, name, read)
+        monkeypatch.setattr(any_manager.switcher, "_get_current_account", read)
+        other_profile = tmp_path / "another-profile"
+        if preset:
+            monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(other_profile))
+
+        with pytest.raises(_ExecCalled) as exc:
+            any_manager.run("2", [], share=False, share_history=False)
+
+        assert exc.value.env["CLAUDE_CONFIG_DIR"] == str(_profile(any_manager))
+        out = capsys.readouterr().out
+        assert "[session mode, API key]" in out
+        assert ("CLAUDE_CONFIG_DIR is already set" in out) is preset
+
 
 # What a launch that found another account under its slot tells the user.
 RETRY = "run the command again"
