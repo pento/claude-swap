@@ -2937,6 +2937,30 @@ class TestRcCommand:
             "run", account, ["remote-control", *forwarded.split()], *options,
         ) in calls
 
+    @pytest.mark.parametrize(("typed", "account", "forwarded", "options"), _RC_LAUNCHES)
+    def test_declared_launch_round_trips(self, typed, account, forwarded, options):
+        """An rc launch is declared as the `cswap run` it is short for: the
+        words cswap exports, plus the arguments claude was given, start
+        `remote-control` again as the same account with the same flags."""
+        from claude_swap.session import SessionManager
+
+        switcher = MagicMock()
+        switcher.resolve_account.return_value = ("2", "user@example.com", "")
+        manager = SessionManager.__new__(SessionManager)
+        manager.switcher = switcher
+        (launch,) = [
+            call for call in self._dispatch(["rc", *typed.split()]) if call[0] == "run"
+        ]
+        _, _, claude_args, share, share_history, require_session = launch
+        words = manager._launch_words(
+            "2", "user@example.com", share, share_history, require_session
+        )
+        assert words[1] == "run"
+        calls = self._dispatch([*words[1:], *claude_args])
+        assert (
+            "run", "user@example.com", ["remote-control", *forwarded.split()], *options,
+        ) in calls
+
     @pytest.mark.parametrize(
         ("typed", "debug"),
         [
@@ -3119,6 +3143,59 @@ class TestRcLaunchesClaude:
         assert result.stdout.splitlines() == claude_argv.split()
         assert "No account mapped" in result.stderr
         assert "profile=none" in result.stderr
+
+
+# Stands in for claude: its process id, the launch declaration it was handed
+# and its argv, a line each.
+_DECLARED_CLAUDE = """#!/bin/sh
+printf '%s\\n' "$$" "$CSWAP_LAUNCH" "$@"
+"""
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="the stand-in claude is a shell script"
+)
+class TestRcDeclaresItsLaunch:
+    """The real entry point again, for what the launched process finds in
+    ``CSWAP_LAUNCH``. The home is empty, so the launch is plain claude."""
+
+    @pytest.mark.parametrize(
+        "typed", ["rc -n probe", "run -- remote-control --name probe"]
+    )
+    def test_the_declared_run_is_the_same_launch(self, typed, tmp_path):
+        """`cswap rc` declares a bare `cswap run`, under the process id claude
+        runs as. The second launch is that declaration with the arguments
+        claude was given, and claude finds the same in both."""
+        from claude_swap.session import AUTH_OVERRIDE_ENV_VARS
+
+        if os.geteuid() == 0:
+            pytest.skip("cswap refuses to launch as root outside a container")
+        for name in ("bin", "home", "cwd"):
+            (tmp_path / name).mkdir()
+        fake = tmp_path / "bin" / "claude"
+        fake.write_text(_DECLARED_CLAUDE)
+        fake.chmod(0o755)
+        env = _subprocess_env(HOME=str(tmp_path / "home"))
+        for var in (*AUTH_OVERRIDE_ENV_VARS, "CLAUDE_SECURESTORAGE_CONFIG_DIR"):
+            env.pop(var, None)
+        env["PATH"] = str(tmp_path / "bin")
+        result = subprocess.run(
+            [sys.executable, "-m", "claude_swap", *typed.split()],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            cwd=tmp_path / "cwd",
+            timeout=60,
+        )
+        assert result.returncode == 0, result.stderr
+        pid, declared, *claude_argv = result.stdout.splitlines()
+        assert json.loads(declared) == {
+            "v": 1,
+            "argv": ["cswap", "run", "--"],
+            "pid": int(pid),
+        }
+        assert claude_argv == ["remote-control", "--name", "probe"]
 
 
 class TestDisableEnableDispatch:
