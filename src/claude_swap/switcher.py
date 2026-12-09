@@ -9316,7 +9316,12 @@ class ClaudeAccountSwitcher:
         if slot is None and r_uuid:
             # Fall back to the account uuid (org-scoped) in case the slot's
             # stored email is stale or synthesized (add-token placeholder).
+            # Never an Anthropic-profile slot, whatever uuid its record
+            # carries: it stores no login, and naming it here would have the
+            # live login saved into it (``_rescue_foreign_successor``).
             for num, acct in data.get("accounts", {}).items():
+                if anthropic_profile.is_profile_record(acct):
+                    continue
                 if (
                     acct.get("uuid")
                     and acct.get("uuid") == r_uuid

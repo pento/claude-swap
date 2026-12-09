@@ -1152,6 +1152,44 @@ class TestIdentityClash:
         assert switcher._read_account_credentials("6", "person@example.com") == ""
         assert switcher._read_account_config("6", "person@example.com") == ""
 
+    def test_a_switch_does_not_store_the_live_login_in_it_by_account_id(
+        self, switcher, temp_home, monkeypatch
+    ):
+        """The config names slot 1 and the live login is looked up as the
+        account whose id the profile record carries (an imported record keeps
+        whatever ``uuid`` its file gave it). The login is nobody's, not the
+        profile slot's to be saved in."""
+        self._clash(switcher, temp_home)
+        _seed_oauth_slot(switcher, "2", "two@example.com")
+        data = switcher._get_sequence_data()
+        data["accounts"]["6"]["uuid"] = "uuid-p"
+        switcher._write_json(switcher.sequence_file, data)
+        (temp_home / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {
+                "emailAddress": "one@example.com", "accountUuid": "uuid-1",
+            }
+        }))
+        live = json.dumps({"claudeAiOauth": {
+            "accessToken": "live-tok", "refreshToken": "live-rtok",
+            "expiresAt": 9999999999999,
+        }})
+        self._live_login(temp_home, live)
+        resolved = {
+            "email": "person@example.com",
+            "organizationUuid": "org-console",
+            "uuid": "uuid-p",
+        }
+        monkeypatch.setattr(
+            "claude_swap.oauth.fetch_oauth_profile", lambda token: resolved
+        )
+
+        assert switcher._attribute_live_credential(
+            "1", "one@example.com", live,
+            {"live": live, "resolved": resolved}, data,
+        ) == ("alien", None)
+        switcher.switch_to("2")
+        assert switcher._read_account_credentials("6", "person@example.com") == ""
+
 
 class TestRelabel:
     def test_relabel_keeps_the_session_profile(self, switcher):
