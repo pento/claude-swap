@@ -23,7 +23,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 
 - `switcher.py`: `ClaudeAccountSwitcher`. Slots, add, remove, switch, swap, move, usage collection and the token refresh gate. See the map below.
 - `autoswitch.py`: `AutoSwitchEngine`. Decides when to switch and reports through typed events; it never prints. `lines.py` holds the per-window switch lines.
-- `session.py`: `SessionManager`, behind `cswap run`. `mappings.py` maps a directory to an account.
+- `session.py`: `SessionManager`, behind `cswap run`. `mappings.py` maps a directory to an account. `anthropic_profile.py` holds the Anthropic-profile slot kind: a Console login Claude Code keeps itself, launched by `cswap run` and kept out of switching, rotation and usage.
 - `signin.py`: runs Claude Code's own sign-in in a scratch profile for `cswap login` and returns what it stored.
 - `desktop.py`: behind `cswap desktop`. Starts a copy of the Claude Desktop app per account on a data folder of its own and finds the running ones.
 - `usage_store.py`: `UsageStore`, the per-account usage table. `poll_policy.py` holds every polling number. `snapshot_source.py` is the read path for dashboards.
