@@ -1205,6 +1205,32 @@ class TestRelabel:
         assert (new_dir / "projects" / "chat.jsonl").read_text() == "history"
         assert not old_dir.exists()
 
+    @pytest.mark.parametrize(
+        "old_label, label",
+        [
+            pytest.param(
+                "first+last@corp.example", "first_last@corp.example", id="same-name"
+            ),
+            pytest.param("Me@corp.example", "me@corp.example", id="case-only"),
+        ],
+    )
+    def test_relabel_keeps_a_session_profile_both_labels_name(
+        self, switcher, old_label, label
+    ):
+        """The directory name keeps only the characters that are safe in a
+        file name, and a filesystem may ignore case, so two labels can name
+        one directory."""
+        switcher.add_profile_account("mythos", slot=6, email=old_label)
+        old_dir = session_dir_for(switcher.backup_dir, "6", old_label)
+        (old_dir / "projects").mkdir(parents=True)
+        (old_dir / "projects" / "chat.jsonl").write_text("history")
+
+        switcher.add_profile_account("mythos", slot=6, email=label)
+
+        assert switcher._get_sequence_data()["accounts"]["6"]["email"] == label
+        new_dir = session_dir_for(switcher.backup_dir, "6", label)
+        assert (new_dir / "projects" / "chat.jsonl").read_text() == "history"
+
 
 class TestExportDamagedProfile:
     def _damage(self, switcher) -> None:

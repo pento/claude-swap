@@ -5835,16 +5835,7 @@ class ClaudeAccountSwitcher:
                 self._ensure_no_live_session(
                     account_num, old_label, "relabelling the slot"
                 )
-                old_dir = self._session_dir(account_num, old_label)
-                new_dir = self._session_dir(account_num, label)
-                if old_dir.exists() and not new_dir.exists():
-                    try:
-                        os.replace(old_dir, new_dir)
-                    except OSError as e:
-                        self._logger.warning(
-                            f"Session profile move skipped during relabel: {e}"
-                        )
-                self._delete_account_files(account_num, old_label)
+                self._relabel_session_profile(account_num, old_label, label)
         elif prior:
             existing_email = prior.get("email", "unknown")
             existing_tag = self._get_display_tag(
@@ -5918,6 +5909,56 @@ class ClaudeAccountSwitcher:
                 f"Not signed in yet: run `cswap run {account_num}`, then "
                 "/login with your Anthropic Console account."
             ))
+
+    def _relabel_session_profile(
+        self, account_num: str, old_label: str, label: str
+    ) -> None:
+        """Carry a slot's session profile from ``old_label`` to ``label``,
+        then prune what is keyed by the old label.
+
+        The profile's directory is named after the label
+        (``session.session_dir_for``), so it is moved, as swap and move do.
+        Two labels can name one directory: the name keeps only the characters
+        that are safe in a file name, and a filesystem may ignore case. The
+        profile is then already where the new label looks for it, so it is
+        left out of the pruning, which would delete it.
+
+        When only the spelling of the name differs, a rename to the new
+        spelling is tried. If the filesystem refuses it, the directory keeps
+        the old spelling, under which the new label finds it all the same.
+        Either way the Keychain item named after the old spelling goes, as it
+        does after any other move: the item's name is derived from the path
+        Claude Code is started with (``session.keychain_service_name``),
+        which is the new spelling from here on.
+
+        The caller has checked that no session is live on the old label.
+        """
+        from claude_swap.session import delete_macos_keychain_entry
+
+        old_dir = self._session_dir(account_num, old_label)
+        new_dir = self._session_dir(account_num, label)
+        try:
+            one_dir = old_dir == new_dir or os.path.samefile(old_dir, new_dir)
+        except OSError:  # one of them is missing or cannot be read
+            one_dir = False
+        if (
+            old_dir != new_dir
+            and old_dir.exists()
+            and (one_dir or not new_dir.exists())
+        ):
+            try:
+                os.replace(old_dir, new_dir)
+            except OSError as e:
+                self._logger.warning(
+                    f"Session profile move skipped during relabel: {e}"
+                )
+        if not one_dir:
+            self._delete_account_files(account_num, old_label)
+            return
+        self._delete_account_credentials(account_num, old_label)
+        self._delete_config_backup(account_num, old_label)
+        if old_dir != new_dir:
+            delete_macos_keychain_entry(old_dir)
 
     def remove_account(self, identifier: str, assume_yes: bool = False) -> None:
         """Remove account from managed accounts.
