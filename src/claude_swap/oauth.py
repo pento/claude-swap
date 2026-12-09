@@ -1264,12 +1264,25 @@ def build_usage_result(data: dict) -> dict | None:
     eu = data.get("extra_usage")
     if eu and eu.get("is_enabled"):
         # Claude Code returns nullable used_credits, monthly_limit, and utilization
-        # (monthly_limit=None = unlimited). All three are needed to render the spend
-        # line, so when any is null skip just the spend entry; five_hour/seven_day
-        # go through unchanged.
+        # (monthly_limit=None = unlimited). The spend line needs used and limit, so
+        # when either is null skip just the spend entry; five_hour/seven_day go
+        # through unchanged. utilization is null on an account with nothing spent
+        # this month (measured 2026-12-01: used_credits 0.0, monthly_limit 50000,
+        # utilization null), so it is worked out from used and limit when missing.
         used_credits = eu.get("used_credits")
         monthly_limit = eu.get("monthly_limit")
         utilization = eu.get("utilization")
+        if utilization is None and used_credits is not None and monthly_limit is not None:
+            # A zero, negative or non-finite limit gives no usable percentage,
+            # so the spend entry is skipped rather than failing the whole fetch.
+            try:
+                limit = float(monthly_limit)
+                if math.isfinite(limit) and limit > 0:
+                    computed = float(used_credits) / limit * 100
+                    if math.isfinite(computed):
+                        utilization = computed
+            except (TypeError, ValueError, OverflowError) as e:
+                _logger.debug("extra_usage utilization fallback failed: %r", e)
         if used_credits is not None and monthly_limit is not None and utilization is not None:
             try:
                 spend_entry: dict = {
