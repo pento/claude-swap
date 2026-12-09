@@ -972,6 +972,102 @@ class TestApiKeyValidation:
         assert "profile is left in place" in str(exc.value)
         self._assert_left_in_place(any_manager)
 
+    def test_probe_timeout_does_not_reuse_a_profile_that_holds_a_claude_ai_login(
+        self, any_manager, fake_status, block_real_keychain
+    ):
+        """The profile holds a claude.ai login while its recorded identity
+        is still the account's, so the identity alone cannot vouch for the
+        profile when the probe does not answer. With nothing running in it,
+        the login is taken out and the launch goes ahead on the key."""
+        _setup(any_manager)
+        profile = _profile(any_manager)
+        (profile / ".credentials.json").write_text(OAUTH_JSON)
+        if Platform.detect() == Platform.MACOS:
+            block_real_keychain.data[_oauth_item_key(profile)] = OAUTH_JSON
+        fake_status.raises = subprocess.TimeoutExpired("claude", 10)
+
+        _setup(any_manager)
+
+        assert not (profile / ".credentials.json").exists()
+        assert _oauth_item_key(profile) not in block_real_keychain.data
+        self._assert_left_in_place(any_manager)
+
+    def test_probe_timeout_with_a_claude_ai_login_under_a_live_session_raises(
+        self, any_manager, fake_status, block_real_keychain
+    ):
+        """A running session keeps the login from being taken out, so
+        nothing vouches for the profile and nothing is launched."""
+        _setup(any_manager)
+        profile = _profile(any_manager)
+        (profile / ".credentials.json").write_text(OAUTH_JSON)
+        if Platform.detect() == Platform.MACOS:
+            block_real_keychain.data[_oauth_item_key(profile)] = OAUTH_JSON
+        _make_live(profile)
+        fake_status.raises = subprocess.TimeoutExpired("claude", 10)
+
+        with pytest.raises(SessionError, match="could not be verified"):
+            _setup(any_manager)
+
+        assert (profile / ".credentials.json").read_text() == OAUTH_JSON
+        self._assert_left_in_place(any_manager)
+
+    def test_probe_timeout_with_a_claude_ai_login_the_keychain_keeps_raises(
+        self, mac_manager, fake_status, block_real_keychain, monkeypatch
+    ):
+        """The seed could not remove the login's Keychain item, so the
+        profile still holds the login and nothing is launched."""
+        _setup(mac_manager)
+        profile = _profile(mac_manager)
+        block_real_keychain.data[_oauth_item_key(profile)] = OAUTH_JSON
+        real_delete = macos_keychain.delete_password
+        login_service = session_mod.keychain_service_name(profile)
+
+        def locked(service, account, *a, **k):
+            if service == login_service:
+                raise macos_keychain.KeychainError("locked")
+            return real_delete(service, account, *a, **k)
+
+        monkeypatch.setattr(macos_keychain, "delete_password", locked)
+        fake_status.raises = subprocess.TimeoutExpired("claude", 10)
+
+        with pytest.raises(SessionError, match="could not be verified"):
+            _setup(mac_manager)
+
+        assert block_real_keychain.data[_oauth_item_key(profile)] == OAUTH_JSON
+        self._assert_left_in_place(mac_manager)
+
+    def test_probe_timeout_reuses_a_profile_that_holds_no_login(
+        self, any_manager, fake_status, monkeypatch
+    ):
+        _setup(any_manager)
+        probes = fake_status.calls
+        fake_status.raises = subprocess.TimeoutExpired("claude", 10)
+
+        def seeded_again(*a, **k):
+            raise AssertionError("a reused profile is not seeded again")
+
+        monkeypatch.setattr(SessionManager, "_seed_api_key_profile", seeded_again)
+        _setup(any_manager)
+
+        # One probe, on the path without the lock.
+        assert fake_status.calls == probes + 1
+        self._assert_left_in_place(any_manager)
+
+    def test_probe_timeout_reuses_a_profile_whose_login_was_emptied(
+        self, any_manager, fake_status, block_real_keychain
+    ):
+        _setup(any_manager)
+        profile = _profile(any_manager)
+        emptied = json.dumps(
+            {"claudeAiOauth": {"accessToken": "", "refreshToken": ""}}
+        )
+        (profile / ".credentials.json").write_text(emptied)
+        fake_status.raises = subprocess.TimeoutExpired("claude", 10)
+
+        _setup(any_manager)
+
+        assert (profile / ".credentials.json").read_text() == emptied
+
     def test_a_profile_that_does_not_hold_the_key_after_setup_is_refused(
         self, any_manager, fake_status, monkeypatch
     ):

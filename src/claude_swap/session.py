@@ -1560,8 +1560,9 @@ class SessionManager:
     ) -> bool:
         """Whether `claude auth status` accepts the profile as the stored key.
 
-        A probe that ran and did not answer leans on the recorded identity,
-        as the OAuth reuse check does.
+        A probe that ran and did not answer leans on what the profile itself
+        holds (:meth:`_api_key_profile_leans_valid`), as the OAuth reuse check
+        does.
         """
         verdict = self._session_validity(
             session_dir, email, org_uuid, kind="api_key"
@@ -1569,8 +1570,39 @@ class SessionManager:
         if verdict == "valid":
             return True
         if verdict == "unknown":
-            return not session_identity_drifted(session_dir, email, org_uuid)
+            return self._api_key_profile_leans_valid(session_dir, email, org_uuid)
         return False
+
+    @staticmethod
+    def _api_key_profile_leans_valid(
+        session_dir: Path, email: str, org_uuid: str
+    ) -> bool:
+        """Whether an API-key profile counts as the key's when its probe ran
+        and did not answer. The caller has already found the stored key in
+        place.
+
+        The recorded identity has to be the account's, and the profile's
+        credential store must hold no claude.ai token. With one saved,
+        `claude auth status` gives ``claude.ai`` as the ``authMethod`` and
+        not the key's (Claude Code 2.1.326, measured on macOS 27.0), which
+        the probe that answers refuses. The recorded identity need not show
+        such a login: it is compared by email, and by organisation only when
+        the slot records one, which an API-key slot does not, and an identity
+        that cannot be read is not taken for another account's.
+
+        A login whose tokens are both empty is not counted. The probe that
+        answers is written to accept such a profile as the key's, with the
+        email missing from its status (``_session_validity``: read from the
+        2.1.326 binary, not measured). The store is read as
+        :func:`read_session_credentials` reads it, so a Keychain that cannot
+        be read is not taken for a login.
+        """
+        from claude_swap import oauth as _oauth
+
+        if session_identity_drifted(session_dir, email, org_uuid):
+            return False
+        login = _oauth.extract_oauth_data(read_session_credentials(session_dir) or "")
+        return not (login and (login.get("accessToken") or login.get("refreshToken")))
 
     def _setup_api_key_session(
         self,
@@ -1675,7 +1707,7 @@ class SessionManager:
             verdict = self._session_validity(
                 session_dir, email, org_uuid, kind="api_key"
             )
-            if verdict == "unknown" and not session_identity_drifted(
+            if verdict == "unknown" and self._api_key_profile_leans_valid(
                 session_dir, email, org_uuid
             ):
                 verdict = "valid"
