@@ -2213,6 +2213,22 @@ class TestRun:
             "cswap", "run", "2", "--",
         ]
 
+    def test_declared_account_is_the_email_when_the_slot_has_moved_on(
+        self, manager, monkeypatch
+    ):
+        """The slot the launch resolved can name another account by the time
+        the words are built (the fast path never reads it again), so the
+        email is declared from whichever slot holds it now."""
+        monkeypatch.setattr(session_mod, "_launch_prog", lambda: "cswap")
+        monkeypatch.setattr(
+            manager.switcher,
+            "resolve_account",
+            lambda ident: ("3", ACCOUNT_EMAIL, ORG_UUID),
+        )
+        assert manager._launch_words("2", ACCOUNT_EMAIL, True, None, False) == [
+            "cswap", "run", ACCOUNT_EMAIL, "--",
+        ]
+
     def test_declared_account_is_the_slot_when_two_accounts_share_the_email(
         self, one_email_two_accounts, monkeypatch
     ):
@@ -2520,6 +2536,28 @@ class TestRunLaunchesTheAccountItResolved:
         with pytest.raises(_ExecCalled) as exc:
             manager.run(ACCOUNT_EMAIL, [])
 
+        assert json.loads(exc.value.env["CSWAP_LAUNCH"])["argv"] == [
+            "cswap", "run", ACCOUNT_EMAIL, "--",
+        ]
+
+    @pytest.mark.parametrize("renumber, _new_slot", RENUMBERINGS)
+    def test_a_renumbered_default_account_launch_declares_the_email(
+        self, two_accounts, capture_exec, monkeypatch, renumber, _new_slot
+    ):
+        """Plain claude on the default login reads the slot once. Renumbered
+        after that, the slot names another account, or none, and the email
+        still names the one that was launched."""
+        monkeypatch.setattr(session_mod, "_launch_prog", lambda: "cswap")
+        monkeypatch.setattr(
+            two_accounts, "_get_current_account", lambda: (ACCOUNT_EMAIL, ORG_UUID)
+        )
+        manager = SessionManager(two_accounts)
+        _after_first_resolve(monkeypatch, two_accounts, renumber)
+
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [])
+
+        assert "CLAUDE_CONFIG_DIR" not in exc.value.env
         assert json.loads(exc.value.env["CSWAP_LAUNCH"])["argv"] == [
             "cswap", "run", ACCOUNT_EMAIL, "--",
         ]

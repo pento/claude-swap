@@ -61,8 +61,8 @@ Claude can relaunch it the same way. The value is compact JSON,
 ``{"v":1,"argv":[...,"--"],"pid":<pid>}``, where ``argv`` is the words that
 reproduce the launch up to the point where Claude's own arguments begin:
 ``[<prog>, "run", <account>, <flags...>, "--"]``. ``<account>`` is the
-account's email when that resolves back to the same slot (a slot number goes
-stale after ``cswap swap`` or ``move``) and the slot number otherwise; the
+account's email when that names one account, in any slot (a slot number goes
+stale after ``cswap swap`` or ``move``), and the slot number otherwise; the
 flags are rebuilt from the parsed choices, never copied from the command line
 (``--no-share``, ``--share-history`` / ``--no-share-history`` only when asked,
 ``--require-session``; ``--debug`` is dropped). Every word is limited to
@@ -1153,7 +1153,9 @@ class SessionManager:
         account = account_num
         if _LAUNCH_WORD.fullmatch(email or ""):
             try:
-                if self.switcher.resolve_account(email)[0] == account_num:
+                # Whatever slot it is in by now: the email names the account,
+                # and ``account_num`` may already name another one.
+                if self.switcher.resolve_account(email)[1] == email:
                     account = email
             except ClaudeSwitchError:
                 pass
