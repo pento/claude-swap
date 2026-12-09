@@ -2118,6 +2118,208 @@ class TestRun:
         # Plain claude behavior: API key is NOT scrubbed (unlike session mode).
         assert exc.value.env["ANTHROPIC_API_KEY"] == "sk-ant-key"
 
+    # -- the launch declaration (CSWAP_LAUNCH) --------------------------------
+
+    @staticmethod
+    def _declared(env):
+        return json.loads(env["CSWAP_LAUNCH"])
+
+    def test_session_path_declares_launch(
+        self, manager, capture_exec, auth_status_tracks_seed, refresh_rotates,
+        monkeypatch,
+    ):
+        monkeypatch.setattr(session_mod, "_launch_prog", lambda: "cswap")
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", ["--resume", "x"])
+
+        # Compact JSON, the account as its email, no flags the user didn't give.
+        assert exc.value.env["CSWAP_LAUNCH"] == json.dumps(
+            {
+                "v": 1,
+                "argv": ["cswap", "run", ACCOUNT_EMAIL, "--"],
+                "pid": os.getpid(),
+            },
+            separators=(",", ":"),
+        )
+
+    def test_declaration_is_all_a_session_launch_adds_to_the_probe_env(
+        self, manager, capture_exec, auth_status_tracks_seed, refresh_rotates,
+        monkeypatch, tmp_path,
+    ):
+        """The launch runs on the environment the probes validated, with the
+        credential-store override dropped from it, and declares itself."""
+        monkeypatch.setattr(session_mod, "_launch_prog", lambda: "cswap")
+        monkeypatch.delenv("CSWAP_LAUNCH", raising=False)
+        monkeypatch.setenv(
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR", str(tmp_path / "another-store")
+        )
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [])
+
+        env = dict(exc.value.env)
+        assert self._declared(env)["argv"] == ["cswap", "run", ACCOUNT_EMAIL, "--"]
+        assert "CLAUDE_SECURESTORAGE_CONFIG_DIR" not in env
+        del env["CSWAP_LAUNCH"]
+        session_dir = session_dir_for(
+            manager.switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert env == _probe_env(session_dir)
+
+    def test_declared_flags_are_rebuilt_from_the_choices(
+        self, manager, capture_exec, auth_status_tracks_seed, refresh_rotates,
+        monkeypatch,
+    ):
+        monkeypatch.setattr(session_mod, "_launch_prog", lambda: "cswap")
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run(
+                "2", [], share=False, share_history=False, require_session=True
+            )
+        assert self._declared(exc.value.env)["argv"] == [
+            "cswap", "run", ACCOUNT_EMAIL,
+            "--no-share", "--no-share-history", "--require-session", "--",
+        ]
+
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [], share_history=True)
+        assert self._declared(exc.value.env)["argv"] == [
+            "cswap", "run", ACCOUNT_EMAIL, "--share-history", "--",
+        ]
+
+    @pytest.mark.parametrize(
+        "email", ["o'brien@example.com", ACCOUNT_EMAIL + "\n"]
+    )
+    def test_declared_account_is_the_slot_when_the_email_has_odd_characters(
+        self, manager, monkeypatch, email
+    ):
+        monkeypatch.setattr(session_mod, "_launch_prog", lambda: "cswap")
+        # An email the word rule rejects (a quote, or a trailing newline a
+        # shell would run as the end of the command), so the slot number goes.
+        words = manager._launch_words("2", email, True, None, False)
+        assert words == ["cswap", "run", "2", "--"]
+
+    def test_a_word_with_a_trailing_newline_is_never_exported(self):
+        env = {"CSWAP_LAUNCH": "inherited"}
+        SessionManager._declare_launch(env, ["cswap", "run", "2\n", "--"])
+        assert "CSWAP_LAUNCH" not in env
+
+    def test_declared_account_is_the_slot_when_the_email_reads_as_an_option(
+        self, manager, monkeypatch
+    ):
+        """`cswap run -x@example.com --` would be refused as an unknown
+        option, so the slot number goes."""
+        monkeypatch.setattr(session_mod, "_launch_prog", lambda: "cswap")
+        email = "-x@example.com"
+        monkeypatch.setattr(
+            manager.switcher, "resolve_account", lambda ident: ("2", email, "")
+        )
+        assert manager._launch_words("2", email, True, None, False) == [
+            "cswap", "run", "2", "--",
+        ]
+
+    def test_a_program_name_that_reads_as_an_option_is_never_exported(self):
+        env = {"CSWAP_LAUNCH": "inherited"}
+        SessionManager._declare_launch(env, ["-c", "run", "2", "--"])
+        assert "CSWAP_LAUNCH" not in env
+
+    def test_declared_account_is_the_slot_when_the_email_leads_elsewhere(
+        self, manager, monkeypatch
+    ):
+        monkeypatch.setattr(session_mod, "_launch_prog", lambda: "cswap")
+        monkeypatch.setattr(
+            manager.switcher, "resolve_account", lambda ident: ("3", "x", "")
+        )
+        assert manager._launch_words("2", ACCOUNT_EMAIL, True, None, False) == [
+            "cswap", "run", "2", "--",
+        ]
+
+    def test_declared_account_is_the_email_when_the_slot_has_moved_on(
+        self, manager, monkeypatch
+    ):
+        """The slot the launch resolved can name another account by the time
+        the words are built (the fast path never reads it again), so the
+        email is declared from whichever slot holds it now."""
+        monkeypatch.setattr(session_mod, "_launch_prog", lambda: "cswap")
+        monkeypatch.setattr(
+            manager.switcher,
+            "resolve_account",
+            lambda ident: ("3", ACCOUNT_EMAIL, ORG_UUID),
+        )
+        assert manager._launch_words("2", ACCOUNT_EMAIL, True, None, False) == [
+            "cswap", "run", ACCOUNT_EMAIL, "--",
+        ]
+
+    def test_declared_account_is_the_slot_when_two_accounts_share_the_email(
+        self, one_email_two_accounts, monkeypatch
+    ):
+        """The email alone is ambiguous then, which the resolver refuses."""
+        monkeypatch.setattr(session_mod, "_launch_prog", lambda: "cswap")
+        manager = SessionManager(one_email_two_accounts)
+        assert manager._launch_words("2", ACCOUNT_EMAIL, True, None, False) == [
+            "cswap", "run", "2", "--",
+        ]
+
+    def test_launch_handed_an_expected_identity_declares_that_account(
+        self, manager, capture_exec, auth_status_tracks_seed, refresh_rotates,
+        monkeypatch,
+    ):
+        """A directory mapping hands over a slot and the account expected in
+        it. The launch that goes ahead is declared by that account's email."""
+        monkeypatch.setattr(session_mod, "_launch_prog", lambda: "cswap")
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [], expected_identity=(ACCOUNT_EMAIL, ORG_UUID))
+        assert self._declared(exc.value.env)["argv"] == [
+            "cswap", "run", ACCOUNT_EMAIL, "--",
+        ]
+
+    def test_fast_path_declares_launch(
+        self, manager, capture_exec, monkeypatch
+    ):
+        monkeypatch.setattr(session_mod, "_launch_prog", lambda: "cswap")
+        monkeypatch.setattr(
+            manager.switcher,
+            "_get_current_account",
+            lambda: (ACCOUNT_EMAIL, ORG_UUID),
+        )
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [])
+
+        assert "CLAUDE_CONFIG_DIR" not in exc.value.env
+        assert self._declared(exc.value.env) == {
+            "v": 1,
+            "argv": ["cswap", "run", ACCOUNT_EMAIL, "--"],
+            "pid": os.getpid(),
+        }
+
+    def test_exec_default_declares_a_bare_run(
+        self, manager, capture_exec, monkeypatch
+    ):
+        monkeypatch.setattr(session_mod, "_launch_prog", lambda: "cswap")
+        with pytest.raises(_ExecCalled) as exc:
+            manager.exec_default([])
+        assert self._declared(exc.value.env)["argv"] == ["cswap", "run", "--"]
+
+    def test_inherited_declaration_is_overwritten(
+        self, manager, capture_exec, auth_status_tracks_seed, refresh_rotates,
+        monkeypatch,
+    ):
+        monkeypatch.setattr(session_mod, "_launch_prog", lambda: "cswap")
+        monkeypatch.setenv("CSWAP_LAUNCH", '{"v":1,"argv":["cswap","run","9","--"],"pid":1}')
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [])
+        declared = self._declared(exc.value.env)
+        assert declared["argv"][2] == ACCOUNT_EMAIL
+        assert declared["pid"] == os.getpid()
+
+    def test_inherited_declaration_is_removed_when_nothing_can_be_exported(
+        self, manager, capture_exec, monkeypatch
+    ):
+        # A program name the word rule rejects leaves nothing safe to export.
+        monkeypatch.setattr(session_mod, "_launch_prog", lambda: "my cswap")
+        monkeypatch.setenv("CSWAP_LAUNCH", '{"v":1,"argv":["cswap","run","9","--"],"pid":1}')
+        with pytest.raises(_ExecCalled) as exc:
+            manager.exec_default([])
+        assert "CSWAP_LAUNCH" not in exc.value.env
+
     def test_exec_default_claude_not_on_path(self, manager, monkeypatch):
         monkeypatch.setattr(session_mod.shutil, "which", lambda name: None)
         with pytest.raises(SessionError, match="not found on PATH"):
@@ -2331,6 +2533,53 @@ class TestRunLaunchesTheAccountItResolved:
             two_accounts.backup_dir, new_slot, ACCOUNT_EMAIL
         )
         assert read_session_identity(session_dir) == (ACCOUNT_EMAIL, ORG_UUID)
+
+    @pytest.mark.parametrize("renumber, _new_slot", RENUMBERINGS)
+    def test_a_renumbered_launch_by_email_declares_the_email(
+        self,
+        two_accounts,
+        capture_exec,
+        auth_status_reads_profile,
+        gate,
+        monkeypatch,
+        renumber,
+        _new_slot,
+    ):
+        """The launch goes ahead on the slot the account moved to. The slot
+        it resolved first names another account by then, or none, so the
+        declaration must not fall back to it."""
+        monkeypatch.setattr(session_mod, "_launch_prog", lambda: "cswap")
+        manager = SessionManager(two_accounts)
+        _after_first_resolve(monkeypatch, two_accounts, renumber)
+
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run(ACCOUNT_EMAIL, [])
+
+        assert json.loads(exc.value.env["CSWAP_LAUNCH"])["argv"] == [
+            "cswap", "run", ACCOUNT_EMAIL, "--",
+        ]
+
+    @pytest.mark.parametrize("renumber, _new_slot", RENUMBERINGS)
+    def test_a_renumbered_default_account_launch_declares_the_email(
+        self, two_accounts, capture_exec, monkeypatch, renumber, _new_slot
+    ):
+        """Plain claude on the default login reads the slot once. Renumbered
+        after that, the slot names another account, or none, and the email
+        still names the one that was launched."""
+        monkeypatch.setattr(session_mod, "_launch_prog", lambda: "cswap")
+        monkeypatch.setattr(
+            two_accounts, "_get_current_account", lambda: (ACCOUNT_EMAIL, ORG_UUID)
+        )
+        manager = SessionManager(two_accounts)
+        _after_first_resolve(monkeypatch, two_accounts, renumber)
+
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [])
+
+        assert "CLAUDE_CONFIG_DIR" not in exc.value.env
+        assert json.loads(exc.value.env["CSWAP_LAUNCH"])["argv"] == [
+            "cswap", "run", ACCOUNT_EMAIL, "--",
+        ]
 
     def test_unknown_slot_is_not_called_a_renumbering(self, two_accounts, capture_exec):
         """Nothing was settled on, so there is nothing to retry: the

@@ -163,6 +163,7 @@ Sessions use your normal `~/.claude` setup (settings, CLAUDE.md, skills, MCP ser
 - **MCP servers.** User-scope servers (`claude mcp add -s user`) are copied from your default profile on every launch, so manage them there. HTTP servers may ask you to authenticate once per account via `/mcp`.
 - `--no-share` launches without your `~/.claude` setup (settings, skills, MCP servers). Chat history is a separate choice.
 - **Your default account.** Running the account that is already your default login starts plain `claude` on that login instead of a session. `--require-session` refuses instead, for scripts that need the isolation.
+- **Launch declaration.** Claude is started with `CSWAP_LAUNCH` in its environment: the command that starts it the same way again, for a tool that restarts it later.
 - **Scripting.** cswap's own notices go to stderr, so `cswap run 2 -- -p "…" --output-format json | jq` works.
 - API-key accounts can't be run in session mode.
 
