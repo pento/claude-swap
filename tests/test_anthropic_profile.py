@@ -544,6 +544,25 @@ class TestRunLaunchesTheSlotItResolved:
             SessionManager(slots).run("6", [])
         assert not any(name.startswith("6-") for name in _profiles(slots))
 
+    @pytest.mark.parametrize(
+        "change",
+        [
+            pytest.param(lambda s: s.swap_accounts("1", "6"), id="swap"),
+            pytest.param(lambda s: s.move_account("6", "7"), id="move"),
+        ],
+    )
+    def test_profile_slot_named_by_its_label_renumbered_after_it_was_resolved(
+        self, slots, capture_exec, monkeypatch, change
+    ):
+        """A label still names the slot under its new number. The launch
+        stops all the same: the session setup would find the slot again and
+        ask for the stored login it never has."""
+        _after_first_resolve(monkeypatch, slots, change)
+        with pytest.raises(SessionError, match=RETRY) as exc:
+            SessionManager(slots).run(PROFILE_LABEL, [])
+        assert "--add-account" not in str(exc.value)
+        assert _profiles(slots) == []
+
 
 # ---------------------------------------------------------------------------
 # Kept out of switch, rotation and usage

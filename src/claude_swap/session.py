@@ -982,13 +982,20 @@ class SessionManager:
         return for any other slot.
 
         ``identity`` is the ``(email, organizationUuid)`` ``run`` resolved the
-        slot to. The slot's record is read once here, for its kind and its
-        profile name together, and held against that identity, so the
-        profile that starts is the resolved account's. When `cswap swap` or
-        `cswap move` put another profile slot under the number in between,
-        nothing is launched and a ``SessionError`` says to retry. A login
-        slot put there, or none, returns from here, and ``setup_session``
-        stops the launch the same way.
+        slot to. The account list is read once here, and the kind and the
+        profile name come from the record that read finds under the number.
+        The launch goes ahead only when that record is the resolved
+        account's, so the profile that starts is the one that was asked for.
+
+        When `cswap swap` or `cswap move` renumbered the slots in between,
+        nothing is launched and a ``SessionError`` says to retry. That is
+        the case when the number holds another profile slot, and when the
+        resolved account is a profile slot under another number: a label or
+        an alias finds it there again, and ``setup_session`` would look for
+        the stored login it never has. Any other record under the number,
+        or none, returns from here. The slot is then an ordinary one, or the
+        resolved account has been removed, which ``setup_session`` finds out
+        when it resolves the identifier again.
 
         The slot stores no credential (see ``anthropic_profile``), so there is
         no same-account fast path, no seeding and no validation probe: the
@@ -999,19 +1006,22 @@ class SessionManager:
         """
         from claude_swap import anthropic_profile
 
-        record = (
-            (self.switcher._get_sequence_data() or {})
-            .get("accounts", {})
-            .get(account_num)
-        )
-        if not anthropic_profile.is_profile_record(record):
-            return
+        def resolved(candidate: dict | None) -> bool:
+            """Whether ``candidate`` is the resolved account's profile record."""
+            return anthropic_profile.is_profile_record(candidate) and (
+                candidate.get("email", ""),
+                candidate.get("organizationUuid", "") or "",
+            ) == identity
+
+        accounts = (self.switcher._get_sequence_data() or {}).get("accounts", {})
+        record = accounts.get(account_num)
         email = identity[0]
-        if (
-            record.get("email", ""),
-            record.get("organizationUuid", "") or "",
-        ) != identity:
-            raise self._account_changed_error(account_num, email)
+        if not resolved(record):
+            if anthropic_profile.is_profile_record(record) or any(
+                resolved(other) for other in accounts.values()
+            ):
+                raise self._account_changed_error(account_num, email)
+            return
         name = anthropic_profile.profile_name_of(record)
         if name is None:
             raise SessionError(
