@@ -117,7 +117,7 @@ If several machines share one home directory, see [Shared home directories](../R
 
 `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN` and the two file-descriptor variants (`CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`, `CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR`) are removed from the session's environment, with a warning, because any of them would override the account you chose. A `CLAUDE_CONFIG_DIR` that is already set is replaced for the launch, also with a warning.
 
-`CLAUDE_SECURESTORAGE_CONFIG_DIR` is removed too, with a warning. While it is set, Claude Code reads its login from the credential store that variable names, not from the session profile. An API-key account does not launch while it is set: the launch stops and says to unset it.
+`CLAUDE_SECURESTORAGE_CONFIG_DIR` is removed too, with a warning. While it is set, Claude Code reads its login from the credential store that variable names, not from the session profile.
 
 The plain `claude` launches described above get your environment unchanged.
 

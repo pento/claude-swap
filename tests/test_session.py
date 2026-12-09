@@ -1773,14 +1773,6 @@ class TestRun:
         assert "CLAUDE_CONFIG_DIR" not in exc.value.env
         assert "already the active default login" in capsys.readouterr().out
 
-    def test_oauth_account_is_unaffected_by_securestorage_dir(
-        self, manager, capture_exec, auth_status_tracks_seed, refresh_rotates, monkeypatch
-    ):
-        # Only an API-key account refuses CLAUDE_SECURESTORAGE_CONFIG_DIR.
-        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "")
-        with pytest.raises(_ExecCalled):
-            manager.run("2", [])
-
     def test_require_session_refuses_fast_path(
         self, manager, capture_exec, monkeypatch
     ):

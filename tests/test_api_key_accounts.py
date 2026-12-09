@@ -430,6 +430,8 @@ class _ProbeState:
 
     def __init__(self) -> None:
         self.calls = 0
+        # The environment of each probe, in order.
+        self.envs: list[dict[str, str]] = []
         self.helper = False
         self.third_party = False
         self.omit_email = False
@@ -448,6 +450,7 @@ def fake_status(monkeypatch, block_real_keychain):
 
     def fake_run(cmd, env=None, **kwargs):
         state.calls += 1
+        state.envs.append(dict(env))
         if state.raises is not None:
             raise state.raises
         config_dir = Path(env["CLAUDE_CONFIG_DIR"])
@@ -1048,19 +1051,33 @@ class TestApiKeyRun:
         assert "ANTHROPIC_API_KEY" not in exc.value.env
         assert "[session mode, API key]" in capsys.readouterr().out
 
-    @pytest.mark.parametrize("value", ["", "/elsewhere"])
-    def test_securestorage_dir_is_refused_before_any_write(
-        self, any_manager, fake_status, capture_exec, monkeypatch, block_real_keychain, value
+    @pytest.mark.parametrize("empty", [False, True])
+    def test_credential_store_override_dropped_from_session_env(
+        self, any_manager, fake_status, capture_exec, monkeypatch, tmp_path, capsys, empty
     ):
+        # Defined is what counts: an empty value selects the default login's
+        # store, a path names another one.
+        value = "" if empty else str(tmp_path / "another-store")
         monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", value)
-        with pytest.raises(SessionError, match="CLAUDE_SECURESTORAGE_CONFIG_DIR is set"):
+        with pytest.raises(_ExecCalled) as exc:
             any_manager.run("2", [], share=False, share_history=False)
-        with pytest.raises(SessionError, match="Account-2's API key"):
-            _setup(any_manager)
-        assert not _profile(any_manager).exists()
-        assert block_real_keychain.data == {} or all(
-            "Claude Code-" not in svc for svc, _ in block_real_keychain.data
-        )
+
+        # `cswap run 2` means the key in account 2's own profile, for the
+        # launch and for every probe that validated the profile before it.
+        profile = _profile(any_manager)
+        assert exc.value.env["CLAUDE_CONFIG_DIR"] == str(profile)
+        assert "CLAUDE_SECURESTORAGE_CONFIG_DIR" not in exc.value.env
+        assert fake_status.envs
+        assert not [
+            env for env in fake_status.envs if "CLAUDE_SECURESTORAGE_CONFIG_DIR" in env
+        ]
+        assert session_mod.profile_api_key_state(profile, API_KEY) == "current"
+        out = capsys.readouterr().out
+        assert "Ignoring CLAUDE_SECURESTORAGE_CONFIG_DIR" in out
+        assert "[session mode, API key]" in out
+        # Only the child's environment changes: cswap's own reads of the
+        # default login still follow the variable.
+        assert os.environ["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == value
 
     @pytest.mark.parametrize("preset", [False, True])
     def test_the_default_login_is_not_read(

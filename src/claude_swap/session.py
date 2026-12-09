@@ -1599,17 +1599,6 @@ class SessionManager:
         the launch with the message to retry.
         """
         identity = (email, org_uuid)
-        # Claude would look for the key's Keychain item under that variable's
-        # location instead of the profile's. Defined but empty it makes Claude
-        # read the default profile's key while the probe still reports the
-        # session's email (read from the Claude Code 2.1.326 binary, not
-        # measured).
-        if "CLAUDE_SECURESTORAGE_CONFIG_DIR" in os.environ:
-            raise SessionError(
-                f"CLAUDE_SECURESTORAGE_CONFIG_DIR is set, so Claude Code would "
-                f"look for Account-{account_num}'s API key outside its session "
-                f"profile. Unset it for this command."
-            )
         try:
             key = self._stored_api_key(account_num, email)
         except SessionError:
