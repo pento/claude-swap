@@ -116,11 +116,11 @@ Every launch on this page, the plain `claude` ones included, starts Claude Code 
 {"v":1,"argv":["cswap","run","user@example.com","--"],"pid":4242}
 ```
 
-- `argv` is the command that repeats the launch, up to the `--` that the arguments for `claude` follow. The account is its email, or its slot number when the email does not lead back to that account alone (two accounts share it) or holds a character a shell would need quoted. A slot number can name another account after `cswap swap` or `cswap move`. `--no-share`, `--share-history`, `--no-share-history` and `--require-session` are there when the launch was given them. A bare `cswap run` names the account its directory's mapping gave it; when there was none, `argv` is `["cswap","run","--"]`. A `cswap rc` launch is declared as the `cswap run` it is short for, so `remote-control` and what follows it are among the arguments for `claude`.
+- `argv` is the command that repeats the launch, up to the `--` that the arguments for `claude` follow. The account is its email, or its slot number when the email does not lead back to that account alone (two accounts share it), holds a character a shell would need quoted, or does not start with a letter or digit. A slot number can name another account after `cswap swap` or `cswap move`. `--no-share`, `--share-history`, `--no-share-history` and `--require-session` are there when the launch was given them. A bare `cswap run` names the account its directory's mapping gave it; when there was none, `argv` is `["cswap","run","--"]`. A `cswap rc` launch is declared as the `cswap run` it is short for, so `remote-control` and what follows it are among the arguments for `claude`.
 - `pid` is the process the value was written for. Everything started inside the session inherits the variable, so it describes only the process whose id is `pid`. On macOS and Linux that is Claude Code. On Windows cswap stays running while Claude Code does, and `pid` is cswap's own.
 - `v` is the format version.
 
-No word of `argv` needs quoting in a shell. The one launch without `CSWAP_LAUNCH` is a launch that cannot be written that way, for example because cswap was started under a name with a space in it. It also removes the value an outer `cswap run` left in its environment.
+No word of `argv` needs quoting in a shell, and the command name and the account start with a letter or digit. The one launch without `CSWAP_LAUNCH` is a launch that cannot be written that way, for example because cswap was started under a name with a space in it. It also removes the value an outer `cswap run` left in its environment.
 
 ## Scripting
 

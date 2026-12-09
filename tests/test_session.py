@@ -2202,6 +2202,25 @@ class TestRun:
         SessionManager._declare_launch(env, ["cswap", "run", "2\n", "--"])
         assert "CSWAP_LAUNCH" not in env
 
+    def test_declared_account_is_the_slot_when_the_email_reads_as_an_option(
+        self, manager, monkeypatch
+    ):
+        """`cswap run -x@example.com --` would be refused as an unknown
+        option, so the slot number goes."""
+        monkeypatch.setattr(session_mod, "_launch_prog", lambda: "cswap")
+        email = "-x@example.com"
+        monkeypatch.setattr(
+            manager.switcher, "resolve_account", lambda ident: ("2", email, "")
+        )
+        assert manager._launch_words("2", email, True, None, False) == [
+            "cswap", "run", "2", "--",
+        ]
+
+    def test_a_program_name_that_reads_as_an_option_is_never_exported(self):
+        env = {"CSWAP_LAUNCH": "inherited"}
+        SessionManager._declare_launch(env, ["-c", "run", "2", "--"])
+        assert "CSWAP_LAUNCH" not in env
+
     def test_declared_account_is_the_slot_when_the_email_leads_elsewhere(
         self, manager, monkeypatch
     ):

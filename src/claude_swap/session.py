@@ -66,8 +66,10 @@ stale after ``cswap swap`` or ``move``), and the slot number otherwise; the
 flags are rebuilt from the parsed choices, never copied from the command line
 (``--no-share``, ``--share-history`` / ``--no-share-history`` only when asked,
 ``--require-session``; ``--debug`` is dropped). Every word is limited to
-``[A-Za-z0-9@%+=:,./_-]`` so it can be typed into a shell unquoted; an email
-outside that set falls back to the slot number. ``pid`` is this process's: on
+``[A-Za-z0-9@%+=:,./_-]`` so it can be typed into a shell unquoted, and the
+program name and the email have to start with a letter or digit, since a
+leading ``-`` reads as an option. An email that breaks either rule falls back
+to the slot number, which passes both. ``pid`` is this process's: on
 POSIX the exec makes it Claude's pid, and the variable is inherited by every
 nested process, so a reader compares it with the pid it is looking at. On
 Windows cswap stays resident as a wrapper, so ``pid`` is cswap's, never
@@ -1151,7 +1153,7 @@ class SessionManager:
         flag was given), so the words never turn a default into a choice.
         """
         account = account_num
-        if _LAUNCH_WORD.fullmatch(email or ""):
+        if _LAUNCH_WORD.fullmatch(email or "") and email[0].isalnum():
             try:
                 # Whatever slot it is in by now: the email names the account,
                 # and ``account_num`` may already name another one.
@@ -1175,11 +1177,18 @@ class SessionManager:
     def _declare_launch(env: dict[str, str], words: list[str] | None) -> None:
         """Put ``CSWAP_LAUNCH`` on ``env``, or drop an inherited one.
 
-        Every word must pass ``_LAUNCH_WORD``; otherwise there is nothing
-        safe to export and the variable is removed, so a nested launch never
-        leaves its parent's words on a process they don't describe.
+        Every word must pass ``_LAUNCH_WORD``, and the first must start with
+        a letter or digit as a command name does (``python -c`` leaves ``-c``
+        as the program name, which reads as an option). Otherwise there is
+        nothing safe to export and the variable is removed, so a nested
+        launch never leaves its parent's words on a process they don't
+        describe.
         """
-        if words and all(_LAUNCH_WORD.fullmatch(w) for w in words):
+        if (
+            words
+            and all(_LAUNCH_WORD.fullmatch(w) for w in words)
+            and words[0][0].isalnum()
+        ):
             env[LAUNCH_ENV] = json.dumps(
                 {"v": 1, "argv": words, "pid": os.getpid()},
                 separators=(",", ":"),
