@@ -55,6 +55,30 @@ Another account under the identifier, or none, stops the launch with a
 message to retry. The lock is released before the exec, so a renumbering
 that starts after the last comparison is not seen.
 
+Launch declaration: every ``cswap run`` launch exports ``CSWAP_LAUNCH`` in the
+environment it gives Claude, so a supervisor that later has to restart that
+Claude can relaunch it the same way. The value is compact JSON,
+``{"v":1,"argv":[...,"--"],"pid":<pid>}``, where ``argv`` is the words that
+reproduce the launch up to the point where Claude's own arguments begin:
+``[<prog>, "run", <account>, <flags...>, "--"]``. ``<account>`` is the
+account's email when that names one account, in any slot (a slot number goes
+stale after ``cswap swap`` or ``move``), and the slot number otherwise; the
+flags are rebuilt from the parsed choices, never copied from the command line
+(``--no-share``, ``--share-history`` / ``--no-share-history`` only when asked,
+``--require-session``; ``--debug`` is dropped). Every word is limited to
+``[A-Za-z0-9@%+=:,./_-]`` so it can be typed into a shell unquoted, and the
+program name and the email have to start with a letter or digit, since a
+leading ``-`` reads as an option. An email that breaks either rule falls back
+to the slot number, which passes both. ``pid`` is this process's: on
+POSIX the exec makes it Claude's pid, and the variable is inherited by every
+nested process, so a reader compares it with the pid it is looking at. On
+Windows cswap stays resident as a wrapper, so ``pid`` is cswap's, never
+Claude's, and a reader that compares pids ignores the value there. A nested
+``cswap run`` overwrites the outer value, and a launch with nothing to export
+removes an inherited one. ``_declare_launch`` sets it just before each of the
+four exec sites: the same-account fast path, the session launch, the
+Anthropic-profile launch and the plain ``cswap run --``.
+
 This module must not import ``switcher`` (switcher imports us for the
 session-aware guards); it receives a ``ClaudeAccountSwitcher`` instance.
 """
@@ -64,6 +88,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -78,6 +103,7 @@ from claude_swap.claude_locks import proper_lockfile
 from claude_swap.exceptions import (
     AccountNotFoundError,
     ClaudeCodeLockTimeout,
+    ClaudeSwitchError,
     CredentialReadError,
     LockError,
     SessionError,
@@ -260,18 +286,39 @@ def mark_session_stale(session_dir: Path) -> bool:
     except OSError:
         return False
 
+
+# The launch declaration (see the module docstring). A word outside this set
+# could not be typed into a shell unquoted, so it is never exported.
+LAUNCH_ENV = "CSWAP_LAUNCH"
+# ``fullmatch``, never ``match`` with ``$``: ``$`` also matches before a
+# trailing newline, which a shell would run as the end of the command.
+_LAUNCH_WORD = re.compile(r"[A-Za-z0-9@%+=:,./_-]{1,256}")
+
+
+def _launch_prog() -> str:
+    """The command name to relaunch with: the bare name the user typed."""
+    from claude_swap.cli import _prog_name  # cli imports this module
+
+    return _prog_name()
+
+
 # Env vars that make claude bypass account OAuth entirely (verified against
 # claude 2.1.175). Dropped from the auth-status probe (they'd fake "logged in"
 # for the wrong reason) AND scrubbed from the session launch env with a
 # warning: `cswap run N` is an explicit request for account N, so letting an
 # exported API key silently hijack the session would defeat the command. The
-# same-account fast path (plain claude, untouched env) does not scrub.
+# same-account fast path (plain claude, untouched env) does not scrub, except
+# for ``ANTHROPIC_PROFILE``. That one makes claude (2.1.332) use an Anthropic
+# profile and not a claude.ai login, and cswap itself sets it in every
+# Anthropic-profile session (``_run_if_anthropic_profile``), so a `cswap run`
+# from inside one would otherwise launch, and probe, the profile.
 AUTH_OVERRIDE_ENV_VARS = (
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "CLAUDE_CODE_OAUTH_TOKEN",
     "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
     "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+    "ANTHROPIC_PROFILE",
 )
 
 # Moves Claude Code's credential store, and only that, away from the config
@@ -841,6 +888,12 @@ class SessionManager:
         self._ensure_not_api_key(account_num, email)
 
         config_dir_preset = os.environ.get("CLAUDE_CONFIG_DIR")
+        # An Anthropic-profile slot has a launch of its own, which does not
+        # return: nothing below applies to a slot that stores no login.
+        self._run_if_anthropic_profile(
+            account_num, identity, claude_bin, claude_args, share,
+            share_history, requested_history, require_session,
+        )
         # Same-account fast path: never create a second credential copy
         # for the account that is already the active default login —
         # two copies of one account can drift if the server rotates the
@@ -891,9 +944,16 @@ class SessionManager:
                 session_dir_for(self.switcher.backup_dir, account_num, email),
                 share_history,
             )
-            env = dict(os.environ)
+            # Not on the Anthropic profile a parent profile session names.
+            env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_PROFILE"}
             # Run on the default login, not on the preset profile.
             env.pop("CLAUDE_CONFIG_DIR", None)
+            self._declare_launch(
+                env,
+                self._launch_words(
+                    account_num, email, share, requested_history, require_session
+                ),
+            )
             self._exec(claude_bin, claude_args, env=env)
         if config_dir_preset:
             warning(
@@ -924,7 +984,14 @@ class SessionManager:
             f"{accent('Launching')} Account-{account_num} ({email}) "
             f"{muted('[session mode]')}"
         )
-        self._exec(claude_bin, claude_args, env=_probe_env(session_dir))
+        env = _probe_env(session_dir)
+        self._declare_launch(
+            env,
+            self._launch_words(
+                account_num, email, share, requested_history, require_session
+            ),
+        )
+        self._exec(claude_bin, claude_args, env=env)
 
     def _history_on_the_fast_path(
         self, session_dir: Path, share_history: bool
@@ -957,6 +1024,151 @@ class SessionManager:
                     "(~/.claude), not the account's own."
                 )
             )
+
+    def _run_if_anthropic_profile(
+        self,
+        account_num: str,
+        identity: tuple[str, str],
+        claude_bin: str,
+        claude_args: list[str],
+        share: bool,
+        share_history: bool,
+        requested_history: bool | None,
+        require_session: bool,
+    ) -> None:
+        """Launch slot ``account_num`` when it is an Anthropic-profile slot;
+        return for any other slot.
+
+        ``share_history`` is the resolved choice the profile is synced with;
+        ``requested_history`` and ``require_session`` are what the launch
+        asked for, which the launch declaration repeats (``_launch_words``).
+        ``require_session`` is met here already, since this launch is always
+        in a session profile.
+
+        ``identity`` is the ``(email, organizationUuid)`` ``run`` resolved the
+        slot to. The account list is read once here, and the kind and the
+        profile name come from the record that read finds under the number.
+        The launch goes ahead only when that record is the resolved
+        account's, so the profile that starts is the one that was asked for.
+
+        When `cswap swap` or `cswap move` renumbered the slots in between,
+        nothing is launched and a ``SessionError`` says to retry. That is
+        the case when the number holds another profile slot, and when the
+        resolved account is a profile slot under another number: a label or
+        an alias finds it there again, and ``setup_session`` would look for
+        the stored login it never has. Any other record under the number,
+        or none, returns from here. The slot is then an ordinary one, or the
+        resolved account has been removed, which ``setup_session`` finds out
+        when it resolves the identifier again.
+
+        The slot stores no credential (see ``anthropic_profile``), so there is
+        no same-account fast path, no seeding and no validation probe: the
+        slot's session profile gets the usual sharing, then Claude Code starts
+        in the environment of every session launch (``_probe_env``) with
+        ``ANTHROPIC_PROFILE`` naming the profile, which makes Claude Code use
+        that profile and not a claude.ai login.
+        """
+        from claude_swap import anthropic_profile
+
+        def resolved(candidate: dict | None) -> bool:
+            """Whether ``candidate`` is the resolved account's profile record."""
+            return anthropic_profile.is_profile_record(candidate) and (
+                candidate.get("email", ""),
+                candidate.get("organizationUuid", "") or "",
+            ) == identity
+
+        accounts = (self.switcher._get_sequence_data() or {}).get("accounts", {})
+        record = accounts.get(account_num)
+        email = identity[0]
+        if not resolved(record):
+            if anthropic_profile.is_profile_record(record) or any(
+                resolved(other) for other in accounts.values()
+            ):
+                raise self._account_changed_error(account_num, email)
+            return
+        name = anthropic_profile.profile_name_of(record)
+        if name is None:
+            raise SessionError(
+                f"Account-{account_num} ({email}) is an Anthropic-profile slot "
+                "with no valid profile name. Re-add it with: cswap add "
+                f"--profile NAME --slot {account_num}"
+            )
+
+        config_dir_preset = os.environ.get("CLAUDE_CONFIG_DIR")
+        if config_dir_preset:
+            warning(
+                f"CLAUDE_CONFIG_DIR is already set ({config_dir_preset}); "
+                "overriding it for this launch."
+            )
+        # ANTHROPIC_PROFILE is replaced below, not ignored.
+        scrubbed = [
+            v for v in AUTH_OVERRIDE_ENV_VARS
+            if v != "ANTHROPIC_PROFILE" and os.environ.get(v)
+        ]
+        if scrubbed:
+            warning(
+                f"Ignoring {', '.join(scrubbed)} for this session — it would "
+                f"override the selected account inside Claude Code."
+            )
+        # Defined, not truthy: an empty value selects the default login's
+        # store.
+        if CREDENTIAL_STORE_ENV_VAR in os.environ:
+            warning(
+                f"Ignoring {CREDENTIAL_STORE_ENV_VAR} for this session: it "
+                "would move Claude Code's credential store away from the "
+                "session's own profile."
+            )
+
+        session_dir = session_dir_for(self.switcher.backup_dir, account_num, email)
+        self._seed_profile_session(session_dir)
+        self._sync_sharing(session_dir, share, share_history)
+
+        if not anthropic_profile.read_profile_state(name).signed_in:
+            warning(anthropic_profile.not_signed_in_notice(name))
+        print(
+            f"{accent('Launching')} Account-{account_num} ({email}) "
+            f"{muted(f'[session mode, Anthropic profile {name}]')}"
+        )
+        env = _probe_env(session_dir)
+        env["ANTHROPIC_PROFILE"] = name
+        self._declare_launch(
+            env,
+            self._launch_words(
+                account_num, email, share, requested_history, require_session
+            ),
+        )
+        self._exec(claude_bin, claude_args, env=env)
+
+    @staticmethod
+    def _seed_profile_session(session_dir: Path) -> None:
+        """Create an Anthropic-profile slot's session profile if needed.
+
+        Only the onboarding keys are seeded, as ``_bootstrap`` does (Claude
+        Code shows onboarding while ``theme`` or ``hasCompletedOnboarding``
+        is missing); no ``oauthAccount`` and no credential. The theme comes
+        from the default profile. Keys already present are kept. A file that
+        exists but does not read as a JSON object is left alone: it is the
+        session's own state (projects, settings), and a claude running in
+        another terminal may be writing it.
+        """
+        _mkdir_private(session_dir)
+        config_path = session_dir / ".claude.json"
+        existing: dict = {}
+        if config_path.exists():
+            try:
+                loaded = json.loads(config_path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+                return
+            if not isinstance(loaded, dict):
+                return
+            existing = loaded
+        if existing.get("theme") and existing.get("hasCompletedOnboarding"):
+            return
+        default = SessionManager._load_json_object(get_default_global_config_path())
+        existing["hasCompletedOnboarding"] = True
+        if not existing.get("theme"):
+            existing["theme"] = (default or {}).get("theme") or "dark"
+        atomic_write_text(config_path, json.dumps(existing, indent=2))
 
     def _resolve_share_history(self, requested: bool | None) -> bool:
         """Whether this launch shares chat history across accounts.
@@ -1071,16 +1283,76 @@ class SessionManager:
 
         Used by `cswap run` (no account, no ``--require-session``) when the
         cwd has no mapping, or its mapped account no longer exists. Equivalent
-        to typing `claude` directly: the unmodified environment is passed
-        through (no session profile, no auth-override scrubbing), so whatever
-        the default login resolves to is what runs.
+        to typing `claude` directly: the environment is passed through as it
+        is apart from the launch declaration (no session profile, no
+        auth-override scrubbing), so whatever the default login resolves to
+        is what runs.
         """
         claude_bin = shutil.which("claude")
         if not claude_bin:
             raise SessionError(
                 "'claude' was not found on PATH. Install Claude Code first."
             )
-        self._exec(claude_bin, claude_args, env=dict(os.environ))
+        env = dict(os.environ)
+        self._declare_launch(env, [_launch_prog(), "run", "--"])
+        self._exec(claude_bin, claude_args, env=env)
+
+    def _launch_words(
+        self,
+        account_num: str,
+        email: str,
+        share: bool,
+        share_history: bool | None,
+        require_session: bool,
+    ) -> list[str]:
+        """The words that relaunch this ``cswap run``, ending in ``--``.
+
+        ``share_history`` is the launch's own request (``None`` when neither
+        flag was given), so the words never turn a default into a choice.
+        """
+        account = account_num
+        if _LAUNCH_WORD.fullmatch(email or "") and email[0].isalnum():
+            try:
+                # Whatever slot it is in by now: the email names the account,
+                # and ``account_num`` may already name another one.
+                if self.switcher.resolve_account(email)[1] == email:
+                    account = email
+            except ClaudeSwitchError:
+                pass
+        words = [_launch_prog(), "run", str(account)]
+        if not share:
+            words.append("--no-share")
+        if share_history is True:
+            words.append("--share-history")
+        elif share_history is False:
+            words.append("--no-share-history")
+        if require_session:
+            words.append("--require-session")
+        words.append("--")
+        return words
+
+    @staticmethod
+    def _declare_launch(env: dict[str, str], words: list[str] | None) -> None:
+        """Put ``CSWAP_LAUNCH`` on ``env``, or drop an inherited one.
+
+        Every word must pass ``_LAUNCH_WORD``, and the first must start with
+        a letter or digit as a command name does (``python -c`` leaves ``-c``
+        as the program name, which reads as an option). Otherwise there is
+        nothing safe to export and the variable is removed, so a nested
+        launch never leaves its parent's words on a process they don't
+        describe.
+        """
+        if (
+            words
+            and all(_LAUNCH_WORD.fullmatch(w) for w in words)
+            and words[0][0].isalnum()
+        ):
+            env[LAUNCH_ENV] = json.dumps(
+                {"v": 1, "argv": words, "pid": os.getpid()},
+                separators=(",", ":"),
+            )
+        else:
+            env.pop(LAUNCH_ENV, None)
 
     def _exec(self, claude_bin: str, claude_args: list[str], env: dict[str, str]) -> NoReturn:
         """Hand the terminal over to claude. Never returns.

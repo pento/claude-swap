@@ -100,13 +100,39 @@ Inside a session's own terminal, the commands that change accounts or the defaul
 
 If several machines share one home directory, see [Shared home directories](../README.md#data-locations): running sessions are found by local process id.
 
+## Anthropic-profile slots
+
+A slot added with `cswap add --profile NAME` stands for a Console login that Claude Code keeps itself ([README](../README.md#add-an-anthropic-console-profile-run-only)). `cswap run` is the only command that starts it (it is never a switch target and never in rotation), and its launch differs from an account's:
+
+- cswap stores no login for it, so none is copied into its profile and no token is refreshed. Claude Code is started with `ANTHROPIC_PROFILE` naming the slot's profile, and reads and renews that login itself.
+- It always runs in its session profile. The slot is never the default login, so there is no plain `claude` launch for it.
+- When the profile is not signed in yet, the launch says so. Run `/login` in the session and choose "Anthropic Console account".
+
+Its profile directory, what that shares with `~/.claude`, chat history and MCP servers work as for any account. [Tokens](#tokens) and [Usage](#usage) do not apply: cswap holds no credential for the slot and reads no usage for it.
+
+The launch sets `ANTHROPIC_PROFILE` in place of any value already there, without a warning. Everything started inside the session inherits it, a `cswap run` typed there included. A session for another account removes it, like the other variables under [Environment](#environment). The plain `claude` launch of the account that is already your default login removes it as well: with it set, Claude Code would start that profile and not the default login. A bare `cswap run` in a directory with no mapping passes it on with the rest of your environment.
+
 ## Environment
 
-`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN` and the two file-descriptor variants (`CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`, `CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR`) are removed from the session's environment, with a warning, because any of them would override the account you chose. A `CLAUDE_CONFIG_DIR` that is already set is replaced for the launch, also with a warning.
+`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_PROFILE` and the two file-descriptor variants (`CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`, `CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR`) are removed from the session's environment, with a warning, because any of them would override the account you chose. A `CLAUDE_CONFIG_DIR` that is already set is replaced for the launch, also with a warning.
 
 `CLAUDE_SECURESTORAGE_CONFIG_DIR` is removed too, with a warning. While it is set, Claude Code reads its login from the credential store that variable names, not from the session profile.
 
-The plain `claude` launches described above get your environment unchanged.
+The plain `claude` launches described above get your environment unchanged apart from `CSWAP_LAUNCH`, described next.
+
+## Launch declaration
+
+Every launch on this page, the plain `claude` ones included, starts Claude Code with `CSWAP_LAUNCH` in its environment. It is for a tool that has to start that Claude Code again later, such as a session manager restoring a terminal. The value is one line of JSON:
+
+```json
+{"v":1,"argv":["cswap","run","user@example.com","--"],"pid":4242}
+```
+
+- `argv` is the command that repeats the launch, up to the `--` that the arguments for `claude` follow. The account is its email, or its slot number when the email does not lead back to that account alone (two accounts share it), holds a character a shell would need quoted, or does not start with a letter or digit. A slot number can name another account after `cswap swap` or `cswap move`. `--no-share`, `--share-history`, `--no-share-history` and `--require-session` are there when the launch was given them. A bare `cswap run` names the account its directory's mapping gave it; when there was none, `argv` is `["cswap","run","--"]`. A `cswap rc` launch is declared as the `cswap run` it is short for, so `remote-control` and what follows it are among the arguments for `claude`.
+- `pid` is the process the value was written for. Everything started inside the session inherits the variable, so it describes only the process whose id is `pid`. On macOS and Linux that is Claude Code. On Windows cswap stays running while Claude Code does, and `pid` is cswap's own.
+- `v` is the format version.
+
+No word of `argv` needs quoting in a shell, and the command name and the account start with a letter or digit. The one launch without `CSWAP_LAUNCH` is a launch that cannot be written that way, for example because cswap was started under a name with a space in it. It also removes the value an outer `cswap run` left in its environment.
 
 ## Scripting
 

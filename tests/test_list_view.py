@@ -14,7 +14,11 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from claude_swap import list_view, printer
-from claude_swap.json_output import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED
+from claude_swap.json_output import (
+    USAGE_ANTHROPIC_PROFILE,
+    USAGE_API_KEY,
+    USAGE_RELOGIN_REQUIRED,
+)
 from claude_swap.switcher import (
     ClaudeAccountSwitcher,
     _bar_row_widths,
@@ -170,6 +174,24 @@ class TestRows:
         assert "38;2;215;95;95" in relogin  # SEV_CRIT
         assert "cswap login 3" in _ESC.sub("", relogin)
         assert "38;2;138;138;138" in api_key  # MUTED
+
+    def test_anthropic_profile_note_is_neutral_with_no_last_seen_line(self):
+        """A reading taken under the slot's label before it became a profile
+        slot is still in the store; it is not this slot's to show."""
+        printer._colors_enabled = True
+        entry = UsageEntry(
+            sentinel=USAGE_ANTHROPIC_PROFILE,
+            last_good=_measured(),
+            fetched_at=time.time(),
+        )
+        (line,) = _usage_entry_lines(entry, None, 6, _layout())
+        assert _ESC.sub("", line) == "Anthropic profile · cswap run only"
+        assert "38;2;138;138;138" in line  # MUTED
+        assert "38;2;215;175;95" not in line  # SEV_WARN
+        printer._colors_enabled = False
+        assert _usage_entry_lines(entry, None, 6) == [
+            "Anthropic profile · cswap run only"
+        ]
 
     def test_expired_login_row_is_critical(self):
         printer._colors_enabled = True
@@ -419,6 +441,31 @@ class TestListAccounts:
         seven = next(line for line in out.splitlines() if "7d:" in line)
         assert "38;2;215;95;95" in seven  # 93% is critical
         assert "38;2;135;175;135m" in seven  # resets within a day: relief colour
+
+
+    @pytest.mark.parametrize("colour", [True, False])
+    def test_terminal_draws_an_anthropic_profile_slot_without_a_warning(
+        self, seeded, capsys, monkeypatch, colour
+    ):
+        seeded.add_profile_account("mythos", slot=6)
+        capsys.readouterr()
+        monkeypatch.setattr(printer, "stdout_is_terminal", lambda: True)
+        printer._colors_enabled = colour
+        _run_list(seeded)
+        out = capsys.readouterr().out
+        block = [
+            line for line in out.splitlines()
+            if "Anthropic profile" in line or "not signed in" in line
+        ]
+        assert [_ESC.sub("", line) for line in block] == [
+            "     Anthropic profile mythos · cswap run only",
+            "     └ not signed in · run: cswap run 6, then /login",
+        ]
+        assert BAR_FILLED in out  # the bar layout, not the plain one
+        for line in block:
+            assert ("38;2;138;138;138" in line) is colour  # MUTED
+            assert "38;2;215;175;95" not in line  # SEV_WARN
+            assert "38;2;215;95;95" not in line  # SEV_CRIT
 
 
 class TestStatus:
