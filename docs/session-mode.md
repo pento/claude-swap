@@ -100,9 +100,21 @@ Inside a session's own terminal, the commands that change accounts or the defaul
 
 If several machines share one home directory, see [Shared home directories](../README.md#data-locations): running sessions are found by local process id.
 
+## Anthropic-profile slots
+
+A slot added with `cswap add --profile NAME` stands for a Console login that Claude Code keeps itself ([README](../README.md#add-an-anthropic-console-profile-run-only)). `cswap run` is the only command that starts it (it is never a switch target and never in rotation), and its launch differs from an account's:
+
+- cswap stores no login for it, so none is copied into its profile and no token is refreshed. Claude Code is started with `ANTHROPIC_PROFILE` naming the slot's profile, and reads and renews that login itself.
+- It always runs in its session profile. The slot is never the default login, so there is no plain `claude` launch for it.
+- When the profile is not signed in yet, the launch says so. Run `/login` in the session and choose "Anthropic Console account".
+
+Its profile directory, what that shares with `~/.claude`, chat history and MCP servers work as for any account. [Tokens](#tokens) and [Usage](#usage) do not apply: cswap holds no credential for the slot and reads no usage for it.
+
+The launch sets `ANTHROPIC_PROFILE` in place of any value already there, without a warning. Everything started inside the session inherits it, a `cswap run` typed there included. A session for another account removes it, like the other variables under [Environment](#environment). The plain `claude` launch of the account that is already your default login removes it as well: with it set, Claude Code would start that profile and not the default login. A bare `cswap run` in a directory with no mapping passes it on with the rest of your environment.
+
 ## Environment
 
-`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN` and the two file-descriptor variants (`CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`, `CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR`) are removed from the session's environment, with a warning, because any of them would override the account you chose. A `CLAUDE_CONFIG_DIR` that is already set is replaced for the launch, also with a warning.
+`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_PROFILE` and the two file-descriptor variants (`CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`, `CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR`) are removed from the session's environment, with a warning, because any of them would override the account you chose. A `CLAUDE_CONFIG_DIR` that is already set is replaced for the launch, also with a warning.
 
 `CLAUDE_SECURESTORAGE_CONFIG_DIR` is removed too, with a warning. While it is set, Claude Code reads its login from the credential store that variable names, not from the session profile.
 

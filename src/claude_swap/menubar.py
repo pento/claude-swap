@@ -34,6 +34,7 @@ from claude_swap import launch_agent, oauth, pace
 from claude_swap.exceptions import ClaudeSwitchError, CredentialReadError
 from claude_swap.fsutil import atomic_write_text
 from claude_swap.printer import warning
+from claude_swap.json_output import USAGE_ANTHROPIC_PROFILE
 from claude_swap.switcher import SENTINEL_NOTES, USAGE_RELOGIN_REQUIRED, sentinel_note
 
 ICON = "⇄"
@@ -610,6 +611,13 @@ def _account_display_usage(entry, account_num: str | int | None = None) -> dict 
     return entry.last_good
 
 
+def is_run_only(display: dict | str | None) -> bool:
+    """Whether an account row is an Anthropic-profile slot, which every
+    switch refuses (it is for ``cswap run`` only), so its item gets no switch
+    callback."""
+    return display == sentinel_note(USAGE_ANTHROPIC_PROFILE)
+
+
 EMPTY_SNAPSHOT: dict = {
     "accounts": [],
     "active_email": None,
@@ -1101,7 +1109,9 @@ def run(switcher) -> int:
                         num, email, display, alias=alias, disabled=disabled, fetched_at=fetched_at,
                         login_expires_at=login_expires_at, quarantined=quarantined,
                     ),
-                    callback=self._make_switch_to(num),
+                    callback=(
+                        None if is_run_only(display) else self._make_switch_to(num)
+                    ),
                 )
                 item.state = 1 if is_active else 0
                 if isinstance(display, str) and display != menu_note(display):
