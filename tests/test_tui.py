@@ -122,8 +122,12 @@ class FakeSwitcher:
         self.calls: list[tuple] = []
         self.fetch_sets: list[set[str] | None] = []
         self.plan_refreshes = 0
+        self.desktop_notes: dict[str, str] = {}
 
     # -- surface the TUI consumes ------------------------------------------
+
+    def desktop_removal_note(self, account_num: str) -> str | None:
+        return self.desktop_notes.get(str(account_num))
 
     def refresh_subscription_plans(self) -> None:
         self.plan_refreshes += 1
@@ -1161,6 +1165,30 @@ class TestDashboard:
             await settle(pilot)
             assert ("remove", "2", True) in fake.calls
 
+    async def test_remove_confirmation_names_the_desktop_folder(self, tmp_path):
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2)], tmp_path
+        )
+        fake.desktop_notes["2"] = "Its Claude Desktop folder (3 MB) is deleted too."
+        app = make_app(fake)
+        seen: list[str] = []
+        pushed = app.push_screen
+
+        def push(screen, *args, **kwargs):
+            seen.append(getattr(screen, "_message", ""))
+            return pushed(screen, *args, **kwargs)
+
+        app.push_screen = push
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            app.confirm_remove("2", "two@example.com")
+            await settle(pilot)
+            app.confirm_remove("1", "one@example.com")
+            await settle(pilot)
+        asked = [m for m in seen if "Remove account" in m]
+        assert "Its Claude Desktop folder (3 MB) is deleted too." in asked[0]
+        assert "Claude Desktop" not in asked[1]
+
     async def test_remove_via_menu_cancel_is_safe(self, tmp_path):
         fake = FakeSwitcher(
             [make_account(1, active=True), make_account(2)], tmp_path
@@ -2028,7 +2056,8 @@ class TestThemeWiring:
 
 class TestWeeklyTick:
     def test_the_weekly_rows_tick_at_the_weekly_line(self):
-        from claude_swap.tui.widgets import _BAR_TICK, account_card_text
+        from claude_swap.tui.widgets import account_card_text
+        from claude_swap.usage_bars import BAR_TICK
 
         acc = make_account(
             1, active=True, entry=make_entry(50.0, 50.0, scoped=[("Fable", 50.0)])
@@ -2041,7 +2070,7 @@ class TestWeeklyTick:
                 for ln in plain.splitlines()
                 if ln.strip().startswith(("5h", "7d", "Fable"))
             }
-            return {label: ln.index(_BAR_TICK) for label, ln in rows.items()}
+            return {label: ln.index(BAR_TICK) for label, ln in rows.items()}
 
         with_weekly = ticks(threshold=85.0, weekly_threshold=97.0)
         assert with_weekly["7d"] > with_weekly["5h"]
