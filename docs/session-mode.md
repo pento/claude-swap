@@ -17,7 +17,7 @@ cswap run                       # the account mapped to this directory (see cswa
 
 You can run the same account in several terminals; they share one profile.
 
-API-key accounts cannot be run in session mode. Make one your default login with `cswap switch` instead.
+An account added from an API key runs the same way. What differs for it is under [API-key accounts](#api-key-accounts).
 
 ## Profiles
 
@@ -80,6 +80,8 @@ Two exceptions:
 
 A bare `cswap run` in a directory with no mapping also starts plain `claude` on the default login. With `--require-session` it refuses instead.
 
+None of this applies to an [API-key account](#api-key-accounts), which always launches in its profile.
+
 ## Tokens
 
 A session refreshes its own copy of the account's token while it runs. After it exits, cswap captures the refreshed login back into the account's stored backup before a switch, swap, move or usage check uses it, so the two do not drift apart.
@@ -89,6 +91,17 @@ While a session is running, switching your default login onto the same account i
 ## Usage
 
 While a session runs, its account's usage is read with the session's own credential, which cswap never refreshes. If the server refuses that read, the account shows as token expired, and the read is not retried until the session renews the credential on its next call.
+
+## API-key accounts
+
+An account added from an API key (`cswap add-token sk-ant-api03-...`) gets a profile like any other, with these differences:
+
+- **It always runs in its profile**, also when the key is your default login. A key does not change, so a second copy of it cannot go stale, and `--require-session` has nothing to refuse.
+- **Where the key is kept.** On macOS, only in a Keychain item of the profile, which cswap writes. If the Keychain does not accept it, the launch stops and the key is not written to a file instead. On Linux and Windows it is `primaryApiKey` in the profile's `.claude.json`.
+- **Every launch checks the key.** The profile has to hold the account's stored key, and `claude auth status` has to report that key as the profile's login. After `cswap add-token` gave the account a new key, the next launch writes it into the profile. It does so with other sessions still running there, and names them.
+- **A claude.ai login in the profile is removed.** Claude Code reports a saved claude.ai login ahead of a stored key (measured with Claude Code 2.1.326), so one left by `/login` inside a session is taken out by the next launch. While a session is running in the profile, that launch stops and asks you to exit it first.
+- **A failed check never deletes the profile.** The launch stops and says what Claude Code reported. The usual causes lie outside the profile: an `apiKeyHelper` in your settings, which `--no-share` keeps out of the profile, or a third-party provider set up in your environment.
+- **There is no token to keep level.** Nothing under [Tokens](#tokens) applies: no refresh before the first launch, nothing captured back after the session, and switching your default login onto the key while its session runs neither warns nor refuses.
 
 ## While a session is running
 
