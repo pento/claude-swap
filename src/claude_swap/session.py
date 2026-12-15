@@ -76,7 +76,8 @@ Windows cswap stays resident as a wrapper, so ``pid`` is cswap's, never
 Claude's, and a reader that compares pids ignores the value there. A nested
 ``cswap run`` overwrites the outer value, and a launch with nothing to export
 removes an inherited one. ``_declare_launch`` sets it just before each of the
-three exec sites.
+four exec sites: the same-account fast path, the session launch, the
+Anthropic-profile launch and the plain ``cswap run --``.
 
 This module must not import ``switcher`` (switcher imports us for the
 session-aware guards); it receives a ``ClaudeAccountSwitcher`` instance.
@@ -890,7 +891,8 @@ class SessionManager:
         # An Anthropic-profile slot has a launch of its own, which does not
         # return: nothing below applies to a slot that stores no login.
         self._run_if_anthropic_profile(
-            account_num, identity, claude_bin, claude_args, share, share_history
+            account_num, identity, claude_bin, claude_args, share,
+            share_history, requested_history, require_session,
         )
         # Same-account fast path: never create a second credential copy
         # for the account that is already the active default login —
@@ -1031,9 +1033,17 @@ class SessionManager:
         claude_args: list[str],
         share: bool,
         share_history: bool,
+        requested_history: bool | None,
+        require_session: bool,
     ) -> None:
         """Launch slot ``account_num`` when it is an Anthropic-profile slot;
         return for any other slot.
+
+        ``share_history`` is the resolved choice the profile is synced with;
+        ``requested_history`` and ``require_session`` are what the launch
+        asked for, which the launch declaration repeats (``_launch_words``).
+        ``require_session`` is met here already, since this launch is always
+        in a session profile.
 
         ``identity`` is the ``(email, organizationUuid)`` ``run`` resolved the
         slot to. The account list is read once here, and the kind and the
@@ -1121,6 +1131,12 @@ class SessionManager:
         )
         env = _probe_env(session_dir)
         env["ANTHROPIC_PROFILE"] = name
+        self._declare_launch(
+            env,
+            self._launch_words(
+                account_num, email, share, requested_history, require_session
+            ),
+        )
         self._exec(claude_bin, claude_args, env=env)
 
     @staticmethod

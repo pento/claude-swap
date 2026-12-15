@@ -321,6 +321,33 @@ class TestRun:
         assert "not signed in" not in captured.err
         assert ACCESS not in captured.out + captured.err
 
+    def test_launch_is_declared_for_a_relaunch(
+        self, switcher, capture_exec, monkeypatch
+    ):
+        """A supervisor restarting the session relaunches it through cswap,
+        into the profile slot, and not as a plain claude."""
+        _write_profile()
+        switcher.add_profile_account("mythos", slot=6)
+        monkeypatch.setattr(session_mod, "_launch_prog", lambda: "cswap")
+        monkeypatch.setenv(
+            "CSWAP_LAUNCH", '{"v":1,"argv":["cswap","run","9","--"],"pid":1}'
+        )
+
+        with pytest.raises(_ExecCalled) as exc:
+            SessionManager(switcher).run(
+                "6", ["--resume", "x"], share=False, share_history=False,
+                require_session=True,
+            )
+
+        assert json.loads(exc.value.env["CSWAP_LAUNCH"]) == {
+            "v": 1,
+            "argv": [
+                "cswap", "run", PROFILE_LABEL, "--no-share",
+                "--no-share-history", "--require-session", "--",
+            ],
+            "pid": os.getpid(),
+        }
+
     def test_seed_keeps_existing_keys(self, switcher, capture_exec):
         switcher.add_profile_account("mythos", slot=6)
         session_dir = session_dir_for(
@@ -380,7 +407,8 @@ class TestRun:
         manager = SessionManager(switcher)
         # Returns (no exec) for an ordinary slot.
         assert hook(
-            manager, "2", ("two@example.com", ""), "/fake/bin/claude", [], True, True
+            manager, "2", ("two@example.com", ""), "/fake/bin/claude", [], True, True,
+            None, False,
         ) is None
 
     @pytest.mark.parametrize("empty", [False, True])
@@ -431,12 +459,22 @@ class TestRun:
             return read()
 
         monkeypatch.setattr(switcher, "_get_sequence_data", counted)
+        # The launch declaration resolves the account again on its own, so
+        # the count is taken when it starts.
+        words = SessionManager._launch_words
+        reads_before_declaring: list[int] = []
+
+        def declaring(self, *args):
+            reads_before_declaring.append(len(reads))
+            return words(self, *args)
+
+        monkeypatch.setattr(SessionManager, "_launch_words", declaring)
         with pytest.raises(_ExecCalled):
             SessionManager(switcher)._run_if_anthropic_profile(
                 "6", (PROFILE_LABEL, "org-console"), "/fake/bin/claude", [],
-                True, True,
+                True, True, None, False,
             )
-        assert len(reads) == 1
+        assert reads_before_declaring == [1]
 
 
 class TestRunLaunchesTheSlotItResolved:
