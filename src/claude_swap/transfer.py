@@ -772,7 +772,7 @@ def import_accounts(
             and final.get("activeAccountNumber") in (None, 0)
             and active_entry is not None
         ):
-            slot = switcher._find_account_slot(
+            slot = switcher._find_login_slot(
                 final, active_entry["email"], active_entry["org_uuid"]
             )
             if slot is not None:

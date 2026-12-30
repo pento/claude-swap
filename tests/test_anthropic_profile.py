@@ -286,6 +286,19 @@ class TestAddProfile:
         assert switcher._get_sequence_data()["accounts"]["6"]["email"] == "old@example.com"
         assert switcher._read_account_credentials("6", "old@example.com")
 
+    def test_failed_mapping_cleanup_does_not_fail_the_add(
+        self, switcher, monkeypatch, capsys
+    ):
+        _seed_oauth_slot(switcher, "6", "old@example.com")
+
+        def fail(*_a):
+            raise OSError("read-only")
+
+        monkeypatch.setattr(switcher, "_prune_mappings", fail)
+        switcher.add_profile_account("mythos", slot=6, assume_yes=True)
+        assert switcher._get_sequence_data()["accounts"]["6"]["kind"] == "profile"
+        assert "Added" in capsys.readouterr().out
+
     def test_label_colliding_with_another_slot_is_refused(self, switcher):
         _seed_oauth_slot(switcher, "1", "me@example.com")
         with pytest.raises(ValidationError, match="distinct --email"):
@@ -1347,3 +1360,52 @@ def test_menubar_gives_a_profile_row_no_switch():
     assert is_run_only(sentinel_note(USAGE_ANTHROPIC_PROFILE))
     assert not is_run_only(None)
     assert not is_run_only({"five_hour": {"pct": 1}})
+
+
+@pytest.mark.parametrize("tokens", [("", ""), ("new", "rnew")])
+def test_switch_does_not_leave_from_a_profile_put_over_the_active_slot(
+    switcher, monkeypatch, tokens
+):
+    """The recorded active slot can be a profile slot; it stores no login, so
+    nothing is backed up under it and no advice names it."""
+    from claude_swap import oauth
+
+    for num in "123":
+        _seed_oauth_slot(switcher, num, f"u{num}@example.com")
+    data = switcher._get_sequence_data()
+    data["activeAccountNumber"] = 2
+    switcher._write_json(switcher.sequence_file, data)
+    switcher.add_profile_account("mythos", slot=2, assume_yes=True)
+    config = switcher._get_claude_config_path()
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(json.dumps(
+        {"oauthAccount": {"emailAddress": "u1@example.com", "organizationUuid": ""}}
+    ))
+    access, refresh = tokens
+    switcher._write_credentials(json.dumps({"claudeAiOauth": {
+        "accessToken": access, "refreshToken": refresh, "expiresAt": 9,
+    }}))
+    monkeypatch.setattr(oauth, "fetch_oauth_profile", lambda _token: None)
+
+    result = switcher.switch_to("3", json_output=True)
+
+    assert switcher._get_sequence_data()["activeAccountNumber"] == 3
+    assert "Account-2" not in json.dumps(result)
+    assert switcher._read_account_config("2", PROFILE_LABEL) == ""
+    assert not switcher._read_account_credentials("2", PROFILE_LABEL)
+
+
+def test_import_does_not_record_a_profile_slot_as_active(switcher, tmp_path):
+    switcher.add_profile_account("mythos", slot=6, email="me@example.com")
+    source = tmp_path / "export.json"
+    source.write_text(json.dumps({
+        "version": 1, "encrypted": False, "activeAccountNumber": 1,
+        "accounts": [{
+            "number": 1, "email": "me@example.com", "uuid": "u",
+            "organizationUuid": "", "organizationName": "", "added": "x",
+            "credentials": json.loads(OAUTH_CREDS),
+            "config": {"oauthAccount": {"emailAddress": "me@example.com"}},
+        }],
+    }))
+    import_accounts(switcher, str(source))
+    assert not switcher._get_sequence_data()["activeAccountNumber"]
