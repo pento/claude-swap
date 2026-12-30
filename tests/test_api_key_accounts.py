@@ -417,6 +417,7 @@ class TestSessionMode:
         monkeypatch.setattr(session_mod.shutil, "which", lambda name: "/fake/claude")
         monkeypatch.setenv("ANTHROPIC_API_KEY", OTHER_KEY)
         monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "other-token")
+        monkeypatch.setattr("sys.argv", ["cswap"])
 
         with pytest.raises(SystemExit):
             mgr.run("2", ["--resume"], share=True)
@@ -425,6 +426,9 @@ class TestSessionMode:
         assert launched["args"] == ["--resume"]
         assert launched["env"]["ANTHROPIC_API_KEY"] == API_KEY
         assert "ANTHROPIC_AUTH_TOKEN" not in launched["env"]
+        declared = json.loads(launched["env"]["CSWAP_LAUNCH"])
+        assert declared["argv"] == ["cswap", "run", "api-key-2@token.local", "--"]
+        assert API_KEY not in launched["env"]["CSWAP_LAUNCH"]
         config = json.loads((session_dir / ".claude.json").read_text(encoding="utf-8"))
         assert config["customApiKeyResponses"]["approved"] == [API_KEY[-20:]]
         assert config["hasCompletedOnboarding"] is True
