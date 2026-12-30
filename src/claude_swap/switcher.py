@@ -31,10 +31,11 @@ from claude_swap.exceptions import (
     TargetSlotError,
     ValidationError,
 )
-from claude_swap import oauth, pin, subscription
+from claude_swap import anthropic_profile, oauth, pin, subscription
 from claude_swap.claude_locks import claude_config_lock, claude_credentials_lock
 from claude_swap.json_output import (
     SCHEMA_VERSION,
+    USAGE_ANTHROPIC_PROFILE,
     USAGE_API_KEY,
     USAGE_FOREIGN_CREDENTIAL,
     USAGE_KEYCHAIN_UNAVAILABLE,
@@ -44,6 +45,7 @@ from claude_swap.json_output import (
     account_ref,
     account_row,
     last_good_usage_fields,
+    profile_fields,
     usage_failure_fields,
     usage_fields,
     usage_freshness_fields,
@@ -280,13 +282,22 @@ ERROR_NOTES = {
 #: that carries no account of its own.
 TOKEN_PLACEHOLDER_DOMAIN = "@token.local"
 
+# Why a rotation passes over an Anthropic-profile slot.
+_PROFILE_SKIP_REASON = "(Anthropic profile, cswap run only)"
+
 SENTINEL_NOTES = {
     USAGE_TOKEN_EXPIRED: "token expired — refresh deferred this pass; retries automatically",
     USAGE_FOREIGN_CREDENTIAL: "live credential belongs to another account — a switch repairs it",
     USAGE_API_KEY: "API key (no quota)",
+    USAGE_ANTHROPIC_PROFILE: "Anthropic profile · cswap run only",
     USAGE_KEYCHAIN_UNAVAILABLE: "keychain unavailable — locked or in use; try again",
     USAGE_RELOGIN_REQUIRED: "re-login needed — refresh token dead; run: cswap login",
 }
+
+#: Sentinels that say what an account is, not that something is wrong with
+#: it. Every view draws their note in its neutral colour, not as a warning,
+#: and puts no "last seen" line under it.
+QUIET_SENTINELS = (USAGE_API_KEY, USAGE_ANTHROPIC_PROFILE)
 
 
 def sentinel_note(sentinel: str, account_num: str | int | None = None) -> str:
@@ -338,6 +349,44 @@ def _plan_marker(record: dict | None, now: float) -> str:
     if now - record["fetchedAt"] >= 2 * subscription.PLAN_TTL_S:
         marker += f" {dimmed('(' + format_age(int(record['fetchedAt'] * 1000)) + ')')}"
     return marker
+
+
+def _profile_lines(
+    account_num: str, name: str, state: anthropic_profile.ProfileState,
+    now: float | None = None,
+    layout: BarLayout | None = None,
+) -> list[str]:
+    """Styled lines (sans indent) for an Anthropic-profile slot in ``list``:
+    what it is, then whether the profile is signed in. Never a token.
+
+    With a ``layout`` (stdout is a terminal) the same two lines are drawn in
+    the bar layout's neutral colour, as an API key's note is: being for
+    ``cswap run`` only is what the slot is, not a fault to warn about."""
+    now = time.time() if now is None else now
+    if not state.signed_in:
+        detail = f"not signed in · run: cswap run {account_num}, then /login"
+    elif state.expires_at is None:
+        detail = "signed in"
+    elif state.expires_at > now:
+        detail = (
+            f"signed in · token expires {oauth.login_expiry_clock(state.expires_at, now)}"
+            f"  in {oauth.format_countdown(state.expires_at - now)}"
+        )
+    else:
+        detail = "signed in · token expired; Claude Code refreshes it on launch"
+    head = f"Anthropic profile {name} · cswap run only"
+    if layout is not None:
+        from rich.text import Text
+
+        from claude_swap import list_view
+
+        neutral = layout.palette.muted
+        lines = [
+            Text(head, style=neutral),
+            *list_view.tree([Text(detail, style=neutral)]),
+        ]
+        return [list_view.to_ansi(t) for t in lines]
+    return [dimmed(head), f"{dimmed('└')} {muted(detail)}"]
 
 
 _AVAILABILITY_RANK = {"usable": 0, "blocked": 1, "unknown": 2}
@@ -417,7 +466,7 @@ def _usage_entry_lines(
         out = [dimmed(sentinel_note(entry.sentinel, account_num))]
         last_seen = last_seen_note(entry)
         children = []
-        if last_seen is not None and entry.sentinel != USAGE_API_KEY:
+        if last_seen is not None and entry.sentinel not in QUIET_SENTINELS:
             children.append(muted(last_seen))
         if login_line is not None:
             children.append(login_line)
@@ -478,7 +527,8 @@ def _bar_entry_lines(
     """``_usage_entry_lines`` in the bar layout (``list_view``): the same
     branches and wording, with a bar per window and the states coloured:
     re-login and an expired login critical, an unavailable or old reading
-    in the warn colour, an API key neutral, a stale reading's bars dimmed.
+    in the warn colour, an API key and an Anthropic profile
+    (``QUIET_SENTINELS``) neutral, a stale reading's bars dimmed.
 
     Rich and ``list_view`` load here, on the terminal path only, so every
     other command keeps its import time."""
@@ -501,14 +551,14 @@ def _bar_entry_lines(
     if entry.sentinel is not None:
         if quarantined:
             style = pal.sev_crit
-        elif entry.sentinel == USAGE_API_KEY:
+        elif entry.sentinel in QUIET_SENTINELS:
             style = pal.muted
         else:
             style = pal.sev_warn
         head = Text(sentinel_note(entry.sentinel, account_num), style=style)
         children = []
         last_seen = last_seen_note(entry)
-        if last_seen is not None and entry.sentinel != USAGE_API_KEY:
+        if last_seen is not None and entry.sentinel not in QUIET_SENTINELS:
             children.append(Text(last_seen, style=pal.muted))
         if compact_login is not None:
             children.append(compact_login)
@@ -1346,11 +1396,12 @@ class ClaudeAccountSwitcher:
 
         Used by switch() and switch_to() to decide whether a target slot can
         be activated without re-adding the account. Tolerates stale sequence
-        entries that reference a removed account record.
+        entries that reference a removed account record. An Anthropic-profile
+        slot is never switchable: it is for ``cswap run`` only.
         """
         data = self._get_sequence_data() or {}
         record = data.get("accounts", {}).get(str(account_num))
-        if not record:
+        if not record or anthropic_profile.is_profile_record(record):
             return False
         email = record.get("email", "")
         # Eligibility only (the snapshot's `switchable` flag, rotation
@@ -2439,6 +2490,8 @@ class ClaudeAccountSwitcher:
         accounts = (self._get_sequence_data() or {}).get("accounts", {})
         updates: dict[str, dict] = {}
         for num, email, _org_name, org_uuid, is_active, creds, _alias in accounts_info:
+            if anthropic_profile.is_profile_record(accounts.get(str(num))):
+                continue  # no claude.ai subscription behind a Console profile
             key = subscription.identity_key(email, org_uuid)
             if not subscription.is_due(records.get(key), store.clock()):
                 continue
@@ -2905,7 +2958,8 @@ class ClaudeAccountSwitcher:
         return disabled
 
     def account_kind_for(self, account_num: str) -> str:
-        """Public wrapper: ``"api_key"`` or ``"oauth"`` (setup-tokens read as oauth)."""
+        """Public wrapper: ``"api_key"``, ``"profile"`` or ``"oauth"`` (setup-tokens
+        read as oauth)."""
         return self._account_kind(account_num)
 
     def account_email(self, account_num: str) -> str:
@@ -3905,7 +3959,7 @@ class ClaudeAccountSwitcher:
     ) -> list[str]:
         """Source-labelled token-status lines for one account's display row."""
         num, email, _org_name, org_uuid, is_active, creds, _alias = account_info
-        if looks_like_api_key(creds):
+        if looks_like_api_key(creds) or self._profile_slot_name(str(num)) is not None:
             return []
         if is_active:
             line = _label_token_status("active profile", creds)
@@ -4047,8 +4101,8 @@ class ClaudeAccountSwitcher:
         keeps a fresh re-login in the backup from reading as drift -- there
         the backup is the later one.
 
-        Four shapes answer None outright: an API-key slot, which has no
-        login family to follow; a profile that an in-session /login
+        Four shapes answer None outright: an API-key or Anthropic-profile slot,
+        which has no login family to follow; a profile that an in-session /login
         re-pointed at another account (a different family, not a newer
         generation of this one); a profile flagged stale (it may still hold a
         superseded login, and cswap has already decided it re-bootstraps); and
@@ -4071,9 +4125,10 @@ class ClaudeAccountSwitcher:
             session_identity_drifted,
         )
 
-        # An API-key slot has no login to follow: a session profile signed in
-        # to the same email is another credential, never a newer generation.
-        if self._account_kind(account_num) == "api_key":
+        # An API-key or Anthropic-profile slot has no login to follow: a session
+        # profile signed in to the same email is another credential, never a
+        # newer generation.
+        if self._account_kind(account_num) != "oauth":
             return None
         session_dir = self._session_dir(account_num, email)
         if is_session_stale(session_dir):
@@ -4615,6 +4670,26 @@ class ClaudeAccountSwitcher:
         return None
 
     @staticmethod
+    def _find_login_slot(
+        data: dict, email: str, organization_uuid: str
+    ) -> str | None:
+        """The slot a Claude Code login with (email, organizationUuid) is
+        stored in, else None.
+
+        ``_find_account_slot`` without Anthropic-profile slots: a profile slot
+        stores no login and is never the live one, so a live login that
+        shares its label and organization is treated as unmanaged rather
+        than backed up into it.
+        """
+        for num, account in data.get("accounts", {}).items():
+            if anthropic_profile.is_profile_record(account):
+                continue
+            if (account.get("email") == email and
+                    account.get("organizationUuid", "") == organization_uuid):
+                return num
+        return None
+
+    @staticmethod
     def _login_ids_fit_slot(
         account: dict, account_uuid: str, organization_uuid: str
     ) -> bool | None:
@@ -4644,12 +4719,14 @@ class ClaudeAccountSwitcher:
         """The one slot a login carrying these ids belongs to, else None.
 
         When the uuid fits several slots, only a slot that records the
-        login's own organisation is named.
+        login's own organisation is named. An Anthropic-profile slot stores
+        no login, so it is never named, whatever uuid its record carries.
         """
         accounts = data.get("accounts", {})
         fits = [
             num for num, account in accounts.items()
-            if cls._login_ids_fit_slot(account, account_uuid, organization_uuid)
+            if not anthropic_profile.is_profile_record(account)
+            and cls._login_ids_fit_slot(account, account_uuid, organization_uuid)
         ]
         if len(fits) > 1:
             fits = [
@@ -4691,6 +4768,13 @@ class ClaudeAccountSwitcher:
         the label says. The answer is None when that leaves no slot: the
         login is then not a managed account's.
 
+        An Anthropic-profile slot (``anthropic_profile``) is never the answer
+        either. It stores no login and is for ``cswap run`` only, so all
+        three steps leave it out: the ids (``_slot_for_login_ids``), the
+        backup search, and the label (``_find_login_slot``), under which a
+        config that names a profile slot's address and organisation names no
+        slot.
+
         The label alone answers when the live store cannot be read for
         certain (a read error, nothing stored, or a Keychain failure that a
         fallback file covered), and with ``CLAUDE_SECURESTORAGE_CONFIG_DIR``
@@ -4713,8 +4797,12 @@ class ClaudeAccountSwitcher:
         separate from it.
         """
         pinned = proof or pin.stands(self)
-        label_slot = None if pinned else self._find_account_slot(data, *identity)
-        accounts = data.get("accounts", {})
+        label_slot = None if pinned else self._find_login_slot(data, *identity)
+        accounts = {
+            num: account
+            for num, account in data.get("accounts", {}).items()
+            if not anthropic_profile.is_profile_record(account)
+        }
         if not accounts or os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR"):
             return label_slot, None
         try:
@@ -4793,7 +4881,9 @@ class ClaudeAccountSwitcher:
         return self._find_account_slot(data, email, organization_uuid) is not None
 
     def _account_kind(self, account_num: str | None) -> str:
-        """Stored kind for a managed slot: ``"api_key"`` or ``"oauth"`` (default).
+        """Stored kind for a managed slot: ``"api_key"``, ``"profile"`` (an
+        Anthropic-profile slot, see ``anthropic_profile``) or ``"oauth"``
+        (default).
 
         Slots added before this field existed have no ``kind`` and read as
         ``"oauth"`` (back-compat).
@@ -4802,7 +4892,46 @@ class ClaudeAccountSwitcher:
             return "oauth"
         data = self._get_sequence_data() or {}
         record = data.get("accounts", {}).get(str(account_num), {})
-        return "api_key" if record.get("kind") == "api_key" else "oauth"
+        kind = record.get("kind")
+        return kind if kind in ("api_key", anthropic_profile.PROFILE_KIND) else "oauth"
+
+    def _profile_slot_name(self, account_num: str) -> str | None:
+        """The slot's Anthropic-profile name, or ``None`` when it is not a
+        profile slot. A profile record whose name is unusable answers with
+        the stored text, so refusals can still name it."""
+        data = self._get_sequence_data() or {}
+        record = data.get("accounts", {}).get(str(account_num))
+        if not anthropic_profile.is_profile_record(record):
+            return None
+        return str(record.get("profile") or "")
+
+    def _refuse_profile_identity_clash(self, email: str, org_uuid: str) -> None:
+        """Refuse to store a login whose address and organization an
+        Anthropic-profile slot already carries.
+
+        Two slots cannot share an identity (directory mappings are keyed by
+        it), and a profile slot stores no login, so the login can neither go
+        into that slot nor beside it. The way out is relabelling the profile.
+        """
+        data = self._get_sequence_data() or {}
+        num = self._find_account_slot(data, email, org_uuid)
+        name = self._profile_slot_name(num) if num is not None else None
+        if name is None:
+            return
+        raise ValidationError(
+            f"Account-{num} is Anthropic profile '{name}' with this login's "
+            "email and organization, and it stores no login; two slots cannot "
+            "share them. Nothing was changed. Give the profile slot another "
+            f"label with: cswap add --profile {name} --slot {num} --email "
+            "ADDRESS, then add this login again."
+        )
+
+    def _refuse_profile_slot_switch(self, account_num: str) -> None:
+        """Profile slots are for ``cswap run`` only; every switch path refuses
+        one before it touches anything."""
+        name = self._profile_slot_name(account_num)
+        if name is not None:
+            raise SwitchError(anthropic_profile.run_only_message(account_num, name))
 
     def _reject_identity_drift_since_verify(
         self, verified: tuple[str, str, str], config: str
@@ -5036,6 +5165,46 @@ class ClaudeAccountSwitcher:
                 "'cswap add-token sk-ant-...' instead of 'cswap add'."
             )
 
+    def _reject_capture_without_login(self, creds: str) -> None:
+        """Guard for ``add_account``: refuse a credential that holds no login.
+
+        The active store can hold only Claude Code's shared fields (such as
+        ``mcpOAuth``) with no ``claudeAiOauth`` tokens, which is what a
+        keyless Console sign-in leaves behind: Claude Code (2.1.332) keeps
+        that login as an Anthropic profile instead (see ``anthropic_profile``). Capturing it would register a slot
+        with nothing to switch to. A JSON object with no ``claudeAiOauth``
+        object and no access or refresh token at the top (the legacy shape)
+        is refused before anything is written. A ``claudeAiOauth`` with both
+        tokens emptied is ``_reject_foreign_credential_capture``'s to refuse.
+        When the profile Claude Code would use is signed in, the message
+        names the command that adds it.
+        """
+        if looks_like_api_key(creds):
+            return
+        try:
+            data = json.loads(creds)
+        except (json.JSONDecodeError, TypeError):
+            return
+        if not isinstance(data, dict):
+            return
+        if isinstance(data.get("claudeAiOauth"), dict):
+            return
+        if data.get("accessToken") or data.get("refreshToken"):
+            return
+        message = (
+            "The active login holds no Claude Code OAuth tokens, so there is "
+            "nothing to add. Nothing was changed."
+        )
+        name = anthropic_profile.active_profile_name()
+        if anthropic_profile.read_profile_state(name).signed_in:
+            message += (
+                f" Claude Code is signed in to Anthropic profile '{name}' "
+                f"(a Console login). Add it with: cswap add --profile {name}"
+            )
+        else:
+            message += " Log in with Claude Code (/login), then run cswap add again."
+        raise ConfigError(message)
+
     def _reject_cross_kind_collision(self, email: str, is_api_key: bool) -> None:
         """Reject registering a token whose (email, personal-org) already exists as
         the *other* kind.
@@ -5056,7 +5225,9 @@ class ClaudeAccountSwitcher:
         existing_kind = self._account_kind(slot)
         new_kind = "api_key" if is_api_key else "oauth"
         if existing_kind != new_kind:
-            existing_label = "API-key" if existing_kind == "api_key" else "OAuth"
+            existing_label = {
+                "api_key": "API-key", anthropic_profile.PROFILE_KIND: "Anthropic-profile",
+            }.get(existing_kind, "OAuth")
             new_label = "API-key" if is_api_key else "OAuth"
             raise ValidationError(
                 f"'{email}' already exists as an {existing_label} account "
@@ -5337,6 +5508,7 @@ class ClaudeAccountSwitcher:
         if identity == pin.UNKNOWN:
             identity, asked = self._ask_whose_login()
         current_email, current_org_uuid, current_account_uuid = identity
+        self._refuse_profile_identity_clash(current_email, current_org_uuid)
 
         # Ask before anything is written. The locked part reads the list again
         # and refuses when a slot the question was about has changed.
@@ -5438,6 +5610,7 @@ class ClaudeAccountSwitcher:
         if not current_creds:
             raise CredentialReadError("No credentials found for current account")
         self._reject_live_api_key_capture(current_creds)
+        self._reject_capture_without_login(current_creds)
         current_creds = asked or self._reject_foreign_credential_capture(
             current_creds, current_email, current_org_uuid, current_account_uuid
         )
@@ -5485,6 +5658,8 @@ class ClaudeAccountSwitcher:
         organization_name = oauth_data.get("organizationName", "") or ""
 
         fresh = self._sequence_data_still_there()
+        # Again under the lock: a profile slot can take this identity meanwhile.
+        self._refuse_profile_identity_clash(current_email, current_org_uuid)
         held = self._find_account_slot(fresh, current_email, current_org_uuid)
 
         # When no slot specified and account already exists, refresh credentials in place
@@ -6108,6 +6283,9 @@ class ClaudeAccountSwitcher:
           ``email`` it must have that address. Otherwise nothing is stored.
         - The account Claude Code is using, when it has no slot, is left to
           ``cswap add``, which stores the login Claude Code holds.
+        - An Anthropic-profile slot (see ``anthropic_profile``) stores no
+          login: naming one is refused before the sign-in, and a sign-in
+          under its address and organization stores nothing.
 
         When the replaced login is the one Claude Code is using, the live
         login is rewritten from the slot (``_activate_stored_login``) before
@@ -6160,6 +6338,15 @@ class ClaudeAccountSwitcher:
                 .get("accounts", {}).get(target, {}).get("organizationName", ""),
                 target_org,
             )
+            profile_name = self._profile_slot_name(target)
+            if profile_name is not None:
+                raise ValidationError(
+                    f"Account {target} is Anthropic profile '{profile_name}', "
+                    "whose login Claude Code keeps itself; cswap login does not "
+                    f"sign it in. Sign in with: cswap run {target}, then /login. "
+                    f"To point the slot at another profile: cswap add --profile "
+                    f"NAME --slot {target}"
+                )
             if self._account_kind(target) == "api_key":
                 raise ValidationError(
                     f"Account {target} is an API key, which has no sign-in. "
@@ -6324,8 +6511,9 @@ class ClaudeAccountSwitcher:
         says whether the account is the one Claude Code is using.
 
         Raises:
-            SignInError: ``target`` no longer holds this account, or the
-                account's slot records another account id.
+            SignInError: ``target`` no longer holds this account, the
+                account's slot records another account id, or that slot is
+                an Anthropic profile.
             ValidationError: ``alias`` belongs to another account.
         """
         data = self._get_sequence_data()
@@ -6338,6 +6526,21 @@ class ClaudeAccountSwitcher:
             raise SignInError(
                 f"Account {target} was removed or moved while the sign-in "
                 "was open. Nothing was changed."
+            )
+        profile_name = (
+            self._profile_slot_name(slot) if slot is not None else None
+        )
+        if profile_name is not None:
+            # An Anthropic-profile slot stores no login and is never switched
+            # to, so an OAuth login can neither be kept as its nor written
+            # into it. Two slots cannot share an address and organization.
+            raise SignInError(
+                f"You signed in as {result.email} [{tag}], but Account {slot} "
+                f"is Anthropic profile '{profile_name}' under the same address "
+                "and organization, and it stores no login. Nothing was "
+                "changed. Give the profile slot another label with: cswap add "
+                f"--profile {profile_name} --slot {slot} --email ADDRESS, then "
+                "run cswap login again."
             )
         stored_uuid = (
             (accounts[slot].get("uuid") or "").strip() if slot is not None else ""
@@ -6397,6 +6600,315 @@ class ClaudeAccountSwitcher:
         if slot is not None:
             self._write_account_credentials(account_num, result.email, credentials)
         return ("added" if slot is None else "updated"), account_num, is_live
+
+    def add_profile_account(
+        self,
+        name: str,
+        slot: int | None = None,
+        alias: str | None = None,
+        email: str | None = None,
+        assume_yes: bool = False,
+    ) -> None:
+        """Register an Anthropic profile (a keyless Console login) as a slot.
+
+        The slot is for ``cswap run`` only (see ``anthropic_profile``). Nothing
+        secret is stored: the record names the profile, and its organization
+        is read from the profile's credential file when Claude Code has
+        written one. The profile need not be signed in yet; the first
+        ``cswap run`` says how to sign in.
+
+        Args:
+            name: The profile name, as Claude Code's ``ANTHROPIC_PROFILE``
+                  takes it.
+            slot: Slot number; auto-assigned when ``None``. Re-adding the
+                  same profile to its own slot refreshes the record and
+                  keeps the user's settings on it.
+            alias: Optional display alias.
+            email: Slot label; defaults to the label a re-added slot already
+                  has, else ``<name>@anthropic-profile.local``.
+            assume_yes: Skip the occupied-slot overwrite prompt.
+
+        Raises:
+            ClaudeSwitchError: the confirmation is needed and stdin is at its
+                  end, or the slot changed while the add was running.
+        """
+        self._refuse_session_shell()
+        try:
+            name = anthropic_profile.validate_profile_name(name)
+        except ValueError as e:
+            raise ValidationError(str(e)) from e
+        if email and not self._validate_email(email):
+            raise ValidationError(f"Invalid email format: {email}")
+        if alias is not None:
+            try:
+                alias = normalize_alias(alias)
+            except ValueError as e:
+                raise ValidationError(str(e)) from e
+        if slot is not None and slot < 1:
+            raise ConfigError("Slot number must be >= 1")
+
+        self._setup_directories()
+        self._init_sequence_file()
+        with FileLock(self.lock_file):
+            self._migrate_org_fields()
+
+        state = anthropic_profile.read_profile_state(name)
+
+        # Refuse and ask before the lock. The locked part checks again.
+        listed = self._sequence_data_still_there()
+        account_num, _ = self._place_profile_slot(
+            listed, name, state.organization_uuid, slot, alias, email
+        )
+        prior = listed.get("accounts", {}).get(account_num)
+        if prior and anthropic_profile.profile_name_of(prior) != name:
+            existing_email = prior.get("email", "unknown")
+            existing_tag = self._get_display_tag(
+                existing_email,
+                prior.get("organizationName", ""),
+                prior.get("organizationUuid", ""),
+            )
+            warning(f"Slot {account_num} already occupied")
+            print(f"{existing_email} {muted(f'[{existing_tag}]')}")
+            if not assume_yes:
+                try:
+                    answer = input(
+                        f"Overwrite slot {account_num}? [y/N] "
+                    ).strip().lower()
+                except KeyboardInterrupt:
+                    print(f"\n{dimmed('Cancelled')}")
+                    return
+                except (EOFError, RuntimeError):  # RuntimeError: stdin closed
+                    print()
+                    raise ClaudeSwitchError(
+                        "Nothing was changed: this add needs a yes, and no "
+                        "answer could be read."
+                    ) from None
+                if answer not in ("y", "yes"):
+                    print(dimmed("Cancelled"))
+                    return
+
+        with FileLock(self.lock_file):
+            account_num = self._add_profile_locked(
+                name, state, slot, alias, email, listed
+            )
+        if not state.signed_in:
+            print(dimmed(
+                f"Not signed in yet: run `cswap run {account_num}`, then "
+                "/login with your Anthropic Console account."
+            ))
+
+    def _place_profile_slot(
+        self,
+        data: dict,
+        name: str,
+        org_uuid: str,
+        slot: int | None,
+        alias: str | None,
+        email: str | None,
+    ) -> tuple[str, str]:
+        """The slot number and label ``add_profile_account`` would use in the
+        account list ``data``. Raises when the add cannot be made there."""
+        accounts = data.get("accounts", {})
+        registered = next(
+            (
+                num for num, record in accounts.items()
+                if anthropic_profile.profile_name_of(record) == name
+            ),
+            None,
+        )
+        if registered is not None and (slot is None or str(slot) != registered):
+            raise ValidationError(
+                f"Anthropic profile '{name}' is already Account-{registered}. "
+                f"Remove it first, or re-add it with --slot {registered}."
+            )
+        account_num = str(slot) if slot is not None else str(
+            self._get_next_account_number()
+        )
+        prior = accounts.get(account_num)
+        # Re-adding keeps the slot's label unless --email names a new one:
+        # the session profile and the directory mappings are keyed by it.
+        if email:
+            label = email
+        elif anthropic_profile.profile_name_of(prior) == name and prior.get("email"):
+            label = prior["email"]
+        else:
+            label = anthropic_profile.default_label(name)
+
+        holder = self._find_account_slot(data, label, org_uuid)
+        if holder is not None and holder != account_num:
+            raise ValidationError(
+                f"'{label}' is already Account-{holder}; two slots cannot "
+                f"share an email and organization. Pass a distinct --email."
+            )
+        if alias is not None:
+            conflict = self._alias_in_use(alias, exclude_num=account_num)
+            if conflict is not None:
+                raise ValidationError(
+                    f"Alias '{alias}' is already used by account {conflict}"
+                )
+        return account_num, label
+
+    def _add_profile_locked(
+        self,
+        name: str,
+        state: anthropic_profile.ProfileState,
+        slot: int | None,
+        alias: str | None,
+        email: str | None,
+        listed: dict,
+    ) -> str:
+        """Rest of :meth:`add_profile_account`; the caller holds
+        ``self.lock_file``. Returns the slot number.
+
+        ``listed`` is the account list the question was made from. A replaced
+        occupant's files go only once the account list no longer names it, as
+        in :meth:`_store_slot`.
+        """
+        org_uuid = state.organization_uuid
+        data = self._sequence_data_still_there()
+        if slot is not None:
+            num = str(slot)
+            self._reject_changed_slot(num, listed, data)
+            was, now = (
+                anthropic_profile.profile_name_of(d.get("accounts", {}).get(num))
+                for d in (listed, data)
+            )
+            if was != now:
+                raise ClaudeSwitchError(
+                    f"Slot {num} changed while this command was running. "
+                    "This command changed nothing; run it again."
+                )
+        account_num, label = self._place_profile_slot(
+            data, name, org_uuid, slot, alias, email
+        )
+        prior = data["accounts"].get(account_num)
+        same_profile = anthropic_profile.profile_name_of(prior) == name
+        old_label = prior.get("email", "") if prior else ""
+
+        carried: dict = {}
+        if prior and same_profile:
+            carried = self._carried_settings(prior)
+            if old_label != label:
+                # The session profile is keyed by the label: move it to the
+                # new one, as swap and move do, so its history survives, then
+                # prune the old keys. The login itself stays in the Anthropic
+                # config dir.
+                self._ensure_no_live_session(
+                    account_num, old_label, "relabelling the slot"
+                )
+                self._relabel_session_profile(account_num, old_label, label)
+        elif prior:
+            self._ensure_no_live_session(account_num, old_label, "the add")
+
+        record = {
+            "email": label,
+            "uuid": "",
+            "organizationUuid": org_uuid,
+            "organizationName": state.organization_name,
+            "added": get_timestamp(),
+            "kind": anthropic_profile.PROFILE_KIND,
+            "profile": name,
+        }
+        record.update(carried)
+        if alias is not None:
+            record["alias"] = alias
+        data["accounts"][account_num] = record
+        data["sequence"] = sorted(set(data["sequence"]) | {int(account_num)})
+        data["lastUpdated"] = get_timestamp()
+        self._write_json(self.sequence_file, data)
+
+        if prior and same_profile:
+            # A new label, or the organization the profile's first sign-in
+            # recorded, changes the slot's identity; keep its mappings on it.
+            from claude_swap.mappings import MappingStore
+
+            try:
+                MappingStore(self.backup_dir).retarget_account(
+                    old_label, prior.get("organizationUuid", "") or "",
+                    label, org_uuid,
+                )
+            except Exception as e:
+                self._logger.error(
+                    f"Directory mappings of {old_label} not updated: {e}"
+                )
+        elif prior:
+            try:
+                self._delete_account_files(account_num, old_label)
+            except Exception as e:
+                why = str(e).partition("\n")[0]
+                self._logger.error(
+                    f"Stale backup left under old key {account_num} "
+                    f"({old_label}): {why}"
+                )
+            if (old_label, prior.get("organizationUuid", "") or "") != (label, org_uuid):
+                try:
+                    self._prune_mappings(
+                        old_label, prior.get("organizationUuid", "") or ""
+                    )
+                except Exception as e:
+                    self._logger.error(
+                        f"Directory mappings of {old_label} not removed: {e}"
+                    )
+
+        self._logger.info(
+            f"Added account {account_num}: Anthropic profile {name} ({label})"
+        )
+        verb = "Updated" if prior and same_profile else "Added"
+        print(
+            f"{accent(verb)} Account {account_num}: {label} "
+            f"{muted(f'(Anthropic profile {name}, cswap run only)')}"
+        )
+        return account_num
+
+    def _relabel_session_profile(
+        self, account_num: str, old_label: str, label: str
+    ) -> None:
+        """Carry a slot's session profile from ``old_label`` to ``label``,
+        then prune what is keyed by the old label.
+
+        The profile's directory is named after the label
+        (``session.session_dir_for``), so it is moved, as swap and move do.
+        Two labels can name one directory: the name keeps only the characters
+        that are safe in a file name, and a filesystem may ignore case. The
+        profile is then already where the new label looks for it, so it is
+        left out of the pruning, which would delete it.
+
+        When only the spelling of the name differs, a rename to the new
+        spelling is tried. If the filesystem refuses it, the directory keeps
+        the old spelling, under which the new label finds it all the same.
+        Either way the Keychain item named after the old spelling goes, as it
+        does after any other move: the item's name is derived from the path
+        Claude Code is started with (``session.keychain_service_name``),
+        which is the new spelling from here on.
+
+        The caller has checked that no session is live on the old label.
+        """
+        from claude_swap.session import delete_macos_keychain_entry
+
+        old_dir = self._session_dir(account_num, old_label)
+        new_dir = self._session_dir(account_num, label)
+        try:
+            one_dir = old_dir == new_dir or os.path.samefile(old_dir, new_dir)
+        except OSError:  # one of them is missing or cannot be read
+            one_dir = False
+        if (
+            old_dir != new_dir
+            and old_dir.exists()
+            and (one_dir or not new_dir.exists())
+        ):
+            try:
+                os.replace(old_dir, new_dir)
+            except OSError as e:
+                self._logger.warning(
+                    f"Session profile move skipped during relabel: {e}"
+                )
+        if not one_dir:
+            self._delete_account_files(account_num, old_label)
+            return
+        self._delete_account_credentials(account_num, old_label)
+        self._delete_config_backup(account_num, old_label)
+        if old_dir != new_dir:
+            delete_macos_keychain_entry(old_dir)
 
     def remove_account(
         self, identifier: str, assume_yes: bool = False, shown: dict | None = None
@@ -6675,7 +7187,12 @@ class ClaudeAccountSwitcher:
             alias = account.get("alias", "") or ""
             is_active = str(num) == active_num
 
-            if is_active:
+            if anthropic_profile.is_profile_record(account):
+                # Never the live login and never holds a stored credential:
+                # Claude Code keeps the profile's token outside cswap.
+                is_active = False
+                creds = ""
+            elif is_active:
                 if active is None:
                     active = self._read_active_credentials()
                 creds = active.value or ""
@@ -7593,6 +8110,9 @@ class ClaudeAccountSwitcher:
         outlive the condition that produced it.
         """
         num, email, _, _, is_active, creds, _alias = account_info
+        if self._profile_slot_name(str(num)) is not None:
+            # Anthropic-profile slot: cswap holds no token, so nothing to fetch.
+            return USAGE_ANTHROPIC_PROFILE
         if looks_like_api_key(creds):
             # Managed API-key account: no subscription quota to fetch.
             return USAGE_API_KEY
@@ -8695,6 +9215,14 @@ class ClaudeAccountSwitcher:
                     break
         return out
 
+    def _profile_row_fields(self, account_num: str) -> dict | None:
+        """``--json`` fields of an Anthropic-profile slot, ``None`` for others."""
+        name = self._profile_slot_name(account_num)
+        if name is None:
+            return None
+        state = anthropic_profile.read_profile_state(name)
+        return profile_fields(name, state.signed_in, state.expires_at)
+
     def _availability_by_slot(
         self,
         accounts_info: list[tuple[int, str, str, str, bool, str, str]],
@@ -8754,6 +9282,7 @@ class ClaudeAccountSwitcher:
                     login_expires_at=oauth.login_expires_at_iso(creds),
                     subscription_plan=(plans or {}).get(str(num)),
                     usable_at=availability[str(num)].resets_at,
+                    profile=self._profile_row_fields(str(num)),
                 )
             )
         payload = {
@@ -8871,7 +9400,18 @@ class ClaudeAccountSwitcher:
                 print(f"  {num}: {label}{tag}{markers}")
             login_expires_at = oauth.login_expires_at_epoch(creds)
             own = _with_own_line(layout, self._policy_from_data(seq_data, str(num)))
-            for line in _usage_entry_lines(entries[str(num)], login_expires_at, num, own):
+            profile_name = self._profile_slot_name(str(num))
+            if profile_name is not None:
+                usage_lines = _profile_lines(
+                    str(num), profile_name,
+                    anthropic_profile.read_profile_state(profile_name),
+                    layout=layout,
+                )
+            else:
+                usage_lines = _usage_entry_lines(
+                    entries[str(num)], login_expires_at, num, own
+                )
+            for line in usage_lines:
                 print(f"     {line}")
 
             if show_token_status:
@@ -9098,7 +9638,7 @@ class ClaudeAccountSwitcher:
             )
             for line in _usage_entry_lines(entry, login_expires_at, account_num, layout):
                 print(f"  {line}")
-        elif self._find_account_slot(data, current_email, current_org_uuid):
+        elif self._find_login_slot(data, current_email, current_org_uuid):
             # The config names a managed account, and the login is not its.
             print(
                 f"{bolded('Status:')} "
@@ -9285,6 +9825,8 @@ class ClaudeAccountSwitcher:
             if not usable or struck or self._login_ended(data, target):
                 if target_disabled:
                     reason = console_reason = "(disabled)"
+                elif self._profile_slot_name(target) is not None:
+                    reason = console_reason = _PROFILE_SKIP_REASON
                 elif struck:
                     reason = console_reason = "(credential rejected by the API)"
                 elif usable:
@@ -9517,6 +10059,17 @@ class ClaudeAccountSwitcher:
                 else:
                     print(f"{accent('Skipping')} Account-{candidate} (disabled)")
                 continue
+            if self._profile_slot_name(candidate) is not None:
+                if json_output:
+                    warnings.append(
+                        f"Skipped Account-{candidate} {_PROFILE_SKIP_REASON}"
+                    )
+                else:
+                    print(
+                        f"{accent('Skipping')} Account-{candidate} "
+                        f"{_PROFILE_SKIP_REASON}"
+                    )
+                continue
             if not self._account_is_switchable(candidate):
                 if json_output:
                     warnings.append(
@@ -9700,6 +10253,7 @@ class ClaudeAccountSwitcher:
         data = self._get_sequence_data()
         if target_account not in data.get("accounts", {}):
             raise AccountNotFoundError(f"Account-{target_account} does not exist")
+        self._refuse_profile_slot_switch(target_account)
 
         # Short-circuit a no-op before mutating (issue #79). A self-switch
         # would first back up the live credentials into the target slot —
@@ -9729,7 +10283,7 @@ class ClaudeAccountSwitcher:
                 recorded = str(data.get("activeAccountNumber"))
                 if cur_slot is None and pin.has_run(self) and (
                     identity == pin.UNKNOWN[:2]
-                    or self._find_account_slot(data, *identity) == recorded
+                    or self._find_login_slot(data, *identity) == recorded
                 ) and (
                     live is None or live.value is None
                     or live.keychain_unavailable or live.degraded
@@ -9868,7 +10422,7 @@ class ClaudeAccountSwitcher:
         if identity is None:
             return result
         data = self._get_sequence_data() or {}
-        slot = self._find_account_slot(data, identity[0], identity[1])
+        slot = self._find_login_slot(data, identity[0], identity[1])
         if slot is None and identity != pin.UNKNOWN[:2]:
             return result
         backup = self._read_account_credentials(slot, identity[0]) if slot else ""
@@ -10081,7 +10635,7 @@ class ClaudeAccountSwitcher:
             not r_org or not own_org or r_org == own_org
         ):
             return ("own-rotated", None)
-        slot = self._find_account_slot(data, r_email, r_org) if r_email else None
+        slot = self._find_login_slot(data, r_email, r_org) if r_email else None
         if slot is not None and r_uuid:
             # When both sides carry a uuid it must agree: an email+org match
             # with a conflicting uuid is a *different* account wearing a
@@ -10095,7 +10649,12 @@ class ClaudeAccountSwitcher:
         if slot is None and r_uuid:
             # Fall back to the account uuid (org-scoped) in case the slot's
             # stored email is stale or synthesized (add-token placeholder).
+            # Never an Anthropic-profile slot, whatever uuid its record
+            # carries: it stores no login, and naming it here would have the
+            # live login saved into it (``_rescue_foreign_successor``).
             for num, acct in data.get("accounts", {}).items():
+                if anthropic_profile.is_profile_record(acct):
+                    continue
                 if (
                     acct.get("uuid")
                     and acct.get("uuid") == r_uuid
@@ -10646,6 +11205,7 @@ class ClaudeAccountSwitcher:
         )
 
         self._refuse_session_shell()
+        self._refuse_profile_slot_switch(target_account)
         warnings_out: list[str] = []
         # Session-mode drift. Switching the default login to an account that
         # also has a live session profile puts the same refresh token in two
@@ -10751,12 +11311,18 @@ class ClaudeAccountSwitcher:
             data = self._get_sequence_data()
             active_account = data.get("activeAccountNumber")
             current_account = str(active_account) if active_account is not None else None
+            if anthropic_profile.is_profile_record(
+                data["accounts"].get(current_account)
+            ):
+                # Added over the active slot. It stores no login, so it is not
+                # the account being left.
+                current_account = None
             target_email = data["accounts"][target_account]["email"]
             to_ref = account_ref(int(target_account), target_email)
             current_identity = self._get_current_account()
             if current_identity is not None:
                 current_email, current_org_uuid = current_identity
-                candidate_slot = self._find_account_slot(
+                candidate_slot = self._find_login_slot(
                     data, current_email, current_org_uuid
                 )
                 # The config's oauthAccount is a claim: it names another
