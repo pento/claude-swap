@@ -6822,10 +6822,15 @@ class ClaudeAccountSwitcher:
             # recorded, changes the slot's identity; keep its mappings on it.
             from claude_swap.mappings import MappingStore
 
-            MappingStore(self.backup_dir).retarget_account(
-                old_label, prior.get("organizationUuid", "") or "",
-                label, org_uuid,
-            )
+            try:
+                MappingStore(self.backup_dir).retarget_account(
+                    old_label, prior.get("organizationUuid", "") or "",
+                    label, org_uuid,
+                )
+            except Exception as e:
+                self._logger.error(
+                    f"Directory mappings of {old_label} not updated: {e}"
+                )
         elif prior:
             try:
                 self._delete_account_files(account_num, old_label)
@@ -6836,9 +6841,14 @@ class ClaudeAccountSwitcher:
                     f"({old_label}): {why}"
                 )
             if (old_label, prior.get("organizationUuid", "") or "") != (label, org_uuid):
-                self._prune_mappings(
-                    old_label, prior.get("organizationUuid", "") or ""
-                )
+                try:
+                    self._prune_mappings(
+                        old_label, prior.get("organizationUuid", "") or ""
+                    )
+                except Exception as e:
+                    self._logger.error(
+                        f"Directory mappings of {old_label} not removed: {e}"
+                    )
 
         self._logger.info(
             f"Added account {account_num}: Anthropic profile {name} ({label})"
@@ -11301,6 +11311,12 @@ class ClaudeAccountSwitcher:
             data = self._get_sequence_data()
             active_account = data.get("activeAccountNumber")
             current_account = str(active_account) if active_account is not None else None
+            if anthropic_profile.is_profile_record(
+                data["accounts"].get(current_account)
+            ):
+                # Added over the active slot. It stores no login, so it is not
+                # the account being left.
+                current_account = None
             target_email = data["accounts"][target_account]["email"]
             to_ref = account_ref(int(target_account), target_email)
             current_identity = self._get_current_account()
