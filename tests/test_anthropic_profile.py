@@ -20,6 +20,7 @@ from claude_swap import anthropic_profile
 from claude_swap import session as session_mod
 from claude_swap.cli import main
 from claude_swap.exceptions import (
+    ClaudeSwitchError,
     ConfigError,
     SessionError,
     SwitchError,
@@ -240,6 +241,50 @@ class TestAddProfile:
         monkeypatch.setattr("builtins.input", lambda _prompt: "n")
         switcher.add_profile_account("mythos", slot=6)
         assert switcher._get_sequence_data()["accounts"]["6"]["email"] == "old@example.com"
+
+    @pytest.mark.parametrize("error", [EOFError, RuntimeError])
+    def test_occupied_slot_without_an_answer_is_an_error(
+        self, switcher, monkeypatch, error
+    ):
+        _seed_oauth_slot(switcher, "6", "old@example.com")
+
+        def no_answer(_prompt):
+            raise error
+
+        monkeypatch.setattr("builtins.input", no_answer)
+        with pytest.raises(ClaudeSwitchError, match="Nothing was changed"):
+            switcher.add_profile_account("mythos", slot=6)
+        assert switcher._get_sequence_data()["accounts"]["6"]["email"] == "old@example.com"
+        assert switcher._read_account_credentials("6", "old@example.com")
+
+    def test_slot_refilled_during_the_question_is_refused(self, switcher, monkeypatch):
+        """The yes was about the account the question named."""
+        _seed_oauth_slot(switcher, "6", "old@example.com")
+
+        def refill(_prompt):
+            _seed_oauth_slot(switcher, "6", "new@example.com")
+            return "y"
+
+        monkeypatch.setattr("builtins.input", refill)
+        with pytest.raises(ClaudeSwitchError, match="Slot 6 now holds new@example.com"):
+            switcher.add_profile_account("mythos", slot=6)
+        assert switcher._get_sequence_data()["accounts"]["6"]["email"] == "new@example.com"
+        assert switcher._read_account_credentials("6", "new@example.com")
+
+    def test_failed_list_write_keeps_the_occupants_login(self, switcher, monkeypatch):
+        _seed_oauth_slot(switcher, "6", "old@example.com")
+        write = switcher._write_json
+
+        def fail_on_profile(path, data):
+            if data.get("accounts", {}).get("6", {}).get("kind") == "profile":
+                raise OSError("disk full")
+            return write(path, data)
+
+        monkeypatch.setattr(switcher, "_write_json", fail_on_profile)
+        with pytest.raises(OSError, match="disk full"):
+            switcher.add_profile_account("mythos", slot=6, assume_yes=True)
+        assert switcher._get_sequence_data()["accounts"]["6"]["email"] == "old@example.com"
+        assert switcher._read_account_credentials("6", "old@example.com")
 
     def test_label_colliding_with_another_slot_is_refused(self, switcher):
         _seed_oauth_slot(switcher, "1", "me@example.com")
